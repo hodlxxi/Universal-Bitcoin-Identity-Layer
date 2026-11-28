@@ -118,21 +118,15 @@ def test_evidence_is_resolved_with_real_record_and_expiry():
     assert store.entitlement(subject).identity_class is IdentityClass.LIMITED
 
 
-def test_client_removes_invite_fragment_before_startup_actions():
-    client = Path(__file__).resolve().parents[2] / "app/static/iac/client.js"
-    harness = """
-const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
-const steps = [];
-vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
-  location: {pathname: "/invite", hash: "#synthetic-fragment"},
-  history: {replaceState: (_state, _title, url) => steps.push(["history", url])},
-  document: {addEventListener: (name) => steps.push(["listener", name])},
-});
-assert.deepEqual(steps, [["history", "/invite"], ["listener", "DOMContentLoaded"]]);
-"""
-    subprocess.run(["node", "-e", harness, str(client)], capture_output=True, check=True, timeout=10)
+def test_client_invitation_lifecycle():
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["node", str(root / "tests/fixtures/iac_invitation_lifecycle.cjs")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stdout
 
 
 @pytest.mark.parametrize(

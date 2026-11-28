@@ -1,27 +1,40 @@
 (() => {
   "use strict";
 
-  let invitation = location.pathname === "/invite" ? location.hash.slice(1) : "";
-  if (location.hash) history.replaceState(null, "", location.pathname);
-
   let csrf;
   let signedIn = false;
   let view = {};
   let call;
   let generation = 0;
+  let ready = false;
   let signing = false;
+  let verifying = false;
+  let invitation = "";
+  let inviteVersion = 0;
+  let preparing = false;
+  let inviteUncertain = false;
   let acquisition;
   let blockedRoom;
   let locked = false;
   let pendingTeardown;
-  let inviteRefused = false;
   let notice = "";
+  const openInvite = location.pathname === "/invite" ? "Open an invitation to continue." : "";
+  const logoutRequired = "Log out and reopen the invitation to use a fresh identity.";
+  const inviteUnavailable = "Invitation unavailable.";
+  const reloadRequired = "Invitation unavailable. Reload the preview and reopen the invitation.";
+  let inviteNotice = openInvite;
   const $ = id => document.getElementById(id);
   const live = new Set(["AUTHORIZED", "CONNECTING", "CONNECTED"]);
 
-  class Denied extends Error {}
+  class Denied extends Error {
+    constructor(status) {
+      super();
+      this.status = status;
+    }
+  }
 
   async function rpc(path, data) {
+    captureInvitation();
     const request = {cache: "no-store", credentials: "same-origin", redirect: "error"};
     if (data !== undefined) Object.assign(request, {
       method: "POST",
@@ -30,17 +43,75 @@
       signal: AbortSignal.timeout(8000),
     });
     const response = await fetch("/iac/" + path, request);
-    if (!response.ok) throw new Denied();
+    if (!response.ok) throw new Denied(response.status);
     return response.json();
   }
 
+  function refuseInvitation() {
+    invitation = "";
+    inviteNotice = logoutRequired;
+  }
+
+  function blockUncertainInvitation() {
+    // The server may have committed a request whose result never reached us.
+    inviteUncertain = true;
+    invitation = "";
+    inviteNotice = reloadRequired;
+  }
+
+  function captureInvitation() {
+    const hash = location.hash;
+    if (!hash) return;
+    history.replaceState(null, "", location.pathname);
+    if (location.pathname !== "/invite") return;
+
+    inviteVersion++;
+    invitation = "";
+    if (signedIn) refuseInvitation();
+    else if (inviteUncertain) inviteNotice = reloadRequired;
+    else if (/^#[A-Za-z0-9_-]{43}$/.test(hash)) {
+      invitation = hash.slice(1);
+      inviteNotice = "Preparing invitation…";
+    } else inviteNotice = inviteUnavailable;
+
+    render();
+    void prepareInvitation();
+  }
+
+  async function prepareInvitation() {
+    if (!invitation || !csrf || preparing || verifying || signedIn) return;
+    const token = invitation;
+    const version = inviteVersion;
+    invitation = "";
+    preparing = true;
+    try {
+      const result = await rpc("invite/prepare", {token});
+      captureInvitation();
+      if (result.prepared !== true) throw new Error("Unknown preparation result");
+      if (version === inviteVersion) inviteNotice = "";
+    } catch (error) {
+      if (!(error instanceof Denied) || error.status >= 500) blockUncertainInvitation();
+      else if (version === inviteVersion) inviteNotice = inviteUnavailable;
+    } finally {
+      // A later prepare must finish after the current one settles on the server.
+      preparing = false;
+      render();
+      void prepareInvitation();
+    }
+  }
+
+  captureInvitation();
+  addEventListener("hashchange", captureInvitation);
+
   function render() {
+    if (!ready) return;
     const state = view.state;
-    $("login").hidden = signedIn || inviteRefused;
-    $("issue").hidden = !signedIn || inviteRefused || (state !== "IDLE" && (
+    $("login").hidden = signedIn || Boolean(inviteNotice);
+    $("login").disabled = signing || !csrf;
+    $("issue").hidden = !signedIn || Boolean(inviteNotice) || (state !== "IDLE" && (
       !view.host || !["ENDED", "DECLINED", "CANCELLED", "EXPIRED", "FAILED"].includes(state)
     ));
-    $("claim").hidden = !signedIn || state !== "READY_TO_CLAIM";
+    $("claim").hidden = !signedIn || Boolean(inviteNotice) || state !== "READY_TO_CLAIM";
     $("logout").hidden = !signedIn;
     $("invite-link").hidden = state !== "ISSUED" || !$("link").value;
     if (state !== "ISSUED") $("link").value = "";
@@ -54,7 +125,7 @@
     $("audio").disabled = $("video").disabled = Boolean(acquisition) || view.room === blockedRoom;
     $("mute").hidden = !call?.media.getAudioTracks().length;
     $("camera").hidden = !call?.media.getVideoTracks().length;
-    $("status").textContent = notice || ({
+    $("status").textContent = inviteNotice || notice || ({
       IDLE: "Create a one-time invite.",
       READY_TO_CLAIM: "Claim the one-time invitation.",
       ISSUED: "Waiting for the recipient.",
@@ -100,21 +171,11 @@
     const result = await rpc("bootstrap");
     signedIn = result.authenticated;
     csrf = result.csrf;
-    if (invitation) {
-      let token = invitation;
-      invitation = "";
-      if (signedIn) {
-        inviteRefused = true;
-        notice = "Log out and reopen the invitation to use a fresh identity.";
-      } else {
-        try { await rpc("invite/prepare", {token}); }
-        catch {
-          inviteRefused = true;
-          notice = "Invitation unavailable.";
-        }
-        token = "";
-      }
-    }
+    captureInvitation();
+    if (signedIn) {
+      if (inviteVersion) refuseInvitation();
+      else inviteNotice = "";
+    } else await prepareInvitation();
     if (signedIn) {
       view = await rpc("attempt/status", {});
       if (live.has(view.state) && view.negotiating) {
@@ -126,9 +187,16 @@
   }
 
   async function login() {
-    if (signing || signedIn || inviteRefused) return;
+    captureInvitation();
+    if (signing || signedIn || inviteNotice || !csrf) return;
+    const version = inviteVersion;
+    const current = () => {
+      // Promise continuations can run before a queued hashchange event.
+      captureInvitation();
+      return version === inviteVersion && !inviteNotice;
+    };
     signing = true;
-    $("login").disabled = true;
+    render();
     try {
       const signer = window.nostr;
       if (!signer) {
@@ -136,7 +204,9 @@
         return;
       }
       const pubkey = await signer.getPublicKey();
+      if (!current()) return;
       const issued = await rpc("auth/challenge", {pubkey});
+      if (!current()) return;
       if (issued.url !== location.origin + "/iac/auth/verify" ||
           !/^HODLXXI:IAC:LOGIN:V0:[0-9a-f]{64}$/.test(issued.challenge)) throw new Denied();
       const tags = [["u", issued.url], ["challenge", issued.challenge]];
@@ -144,25 +214,34 @@
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(
         JSON.stringify([0, pubkey, unsigned.created_at, 22242, tags, ""])
       ));
+      if (!current()) return;
       const id = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
       const proof = await signer.signEvent(unsigned);
+      if (!current()) return;
       if (proof?.id !== id || proof.pubkey !== pubkey || proof.created_at !== issued.created_at ||
           proof.kind !== 22242 || proof.content !== "" || JSON.stringify(proof.tags) !== JSON.stringify(tags) ||
           !/^[0-9a-f]{128}$/.test(proof.sig)) throw new Denied();
+      verifying = true;
       const result = await rpc("auth/verify", {event: {
         id, pubkey, created_at: issued.created_at, kind: 22242, tags, content: "", sig: proof.sig,
       }});
+      verifying = false;
       signedIn = result.authenticated;
       csrf = result.csrf;
+      captureInvitation();
+      // A submitted proof can only finish under its original binding.
+      if (signedIn && version !== inviteVersion) refuseInvitation();
       notice = "";
       view = await rpc("attempt/status", {});
       schedule();
-    } catch {
-      notice = "Unable to verify the test signer.";
+    } catch (error) {
+      if (verifying && (!(error instanceof Denied) || error.status >= 500)) blockUncertainInvitation();
+      else if (current()) notice = "Unable to verify the test signer.";
     } finally {
+      verifying = false;
       signing = false;
-      $("login").disabled = false;
       render();
+      void prepareInvitation();
     }
   }
 
@@ -397,6 +476,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    ready = true;
     $("login").onclick = login;
     $("issue").onclick = action(async () => {
       const result = await rpc("invite/issue", {});
@@ -404,7 +484,10 @@
       $("link").value = result.link;
     });
     $("copy").onclick = action(async () => { await navigator.clipboard.writeText($("link").value); });
-    $("claim").onclick = action(async () => { view = await rpc("invite/claim", {}); });
+    $("claim").onclick = action(async () => {
+      captureInvitation();
+      if (!inviteNotice) view = await rpc("invite/claim", {});
+    });
     $("accept").onclick = action(async () => {
       view = await rpc("attempt/consent", {attempt: view.attempt, accept: true});
     });
@@ -424,6 +507,7 @@
       signedIn = false;
       view = {};
       csrf = undefined;
+      inviteNotice = openInvite;
       generation++;
       await start();
     }, {endsMedia: true});

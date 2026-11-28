@@ -494,25 +494,33 @@ def denied(result):
 
 def signout(browser):
     browser.click("logout")
-    wait_for("Logout did not return to the signed-out UI", lambda: browser.sees("#login"))
+    wait_for(
+        "Logout did not return to the signed-out UI",
+        lambda: not browser.sees("#logout")
+        and (browser.sees("#login") or browser.status() == "Open an invitation to continue."),
+    )
 
 
-def room_from_ui(alice, bob, *, reopen_failures=None):
+def room_from_ui(alice, bob, *, same_document=False):
     alice.click("issue")
     link = wait_for(
         "Invitation was not issued by the Full host", lambda: alice.js("document.querySelector('#link').value")
     )
     require(re.fullmatch(re.escape(ORIGIN) + r"/invite#[A-Za-z0-9_-]{43}", link), "Unexpected invitation format")
-    if bob.js("location.pathname") == "/invite":
-        if reopen_failures is not None:
-            bob.visit(link)
-            if bob.js("Boolean(location.hash)"):
-                reopen_failures.append("Same-document invitation reopening left the fragment unprocessed")
-                print("FAIL: Same-document invitation reopening left the fragment unprocessed.", flush=True)
-        # Each independent case signs in through a fresh preview document.
+    prepared = 0
+    if same_document:
+        require(bob.js("location.pathname") == "/invite", "Reopening requires a prior invitation document")
+        require(not bob.sees("#logout"), "Reopening requires explicit logout")
+        bob.js("window.iacReopenMarker = true")
+        prepared = prepared_count(bob)
+    elif bob.js("location.pathname") == "/invite":
+        # Independent media cases use fresh instrumentation.
         bob.visit()
     bob.visit(link)
-    require(not bob.js("location.hash || location.search"), "Invite fragment remained in browser history URL")
+    wait_for(
+        "Invitation was not cleared and prepared",
+        lambda: not bob.js("location.hash || location.search") and prepared_count(bob) == prepared + 1,
+    )
     token = link.split("#", 1)[1]
     bob.privacy(alice.subject, token)
     bob.sign()
@@ -537,7 +545,33 @@ def room_from_ui(alice, bob, *, reopen_failures=None):
         wait_for("Mutual consent did not authorize media UI", lambda: browser.sees("#audio"))
     status, view = bob.api("attempt/status")
     require(status == 200 and view["state"] == "AUTHORIZED", "Mutual consent did not authorize exactly one call")
+    if same_document:
+        require(bob.js("window.iacReopenMarker === true"), "Invitation reopened in a replacement document")
+        print("Signed-out guest reopened, signed, claimed and authorized an invite on the same document.", flush=True)
     return link, view["room"]
+
+
+def prepared_count(browser):
+    return sum(row == {"path": "/iac/invite/prepare", "status": 200} for row in browser.state()["requests"])
+
+
+def active_guest_reopening(bob, room):
+    prepared = prepared_count(bob)
+    bob.js("window.iacActiveInviteMarker = true")
+    bob.visit(f"{ORIGIN}/invite#{secrets.token_urlsafe(32)}")
+    wait_for(
+        "An authenticated guest was not prompted to log out and reopen the invitation",
+        lambda: bob.status() == "Log out and reopen the invitation to use a fresh identity.",
+    )
+    require(
+        bob.js("window.iacActiveInviteMarker === true && !location.hash")
+        and bob.sees("#logout")
+        and bob.sees("#hangup")
+        and prepared_count(bob) == prepared
+        and bob.api("attempt/status")[1].get("room") == room,
+        "Opening another invitation replaced an active room or prepared a new invitation",
+    )
+    print("Signed-in guest declined a new fragment and retained the authorized room.", flush=True)
 
 
 def closed(browser, *, expected_peer):
@@ -550,8 +584,8 @@ def closed(browser, *, expected_peer):
     )
 
 
-def media_cancel(alice, bob, action, *, reopen_failures=None):
-    room_from_ui(alice, bob, reopen_failures=reopen_failures)
+def media_cancel(alice, bob, action, *, same_document=False):
+    room_from_ui(alice, bob, same_document=same_document)
     bob.js("iacBrowserTest.hold()")
     bob.click("video")
     wait_for("Browser did not hold a real pending media result", lambda: bob.state()["pendingMedia"])
@@ -788,7 +822,6 @@ def main(scratch, sha):
     ca, tls = certificates(scratch)
     keys = tuple(PrivateKey() for _ in range(3))
     subjects = [key.public_key_xonly.format().hex() for key in keys]
-    reopen_failures = []
 
     def accounts():
         return SyntheticAccounts(subjects, {subjects[0]: evidence(subjects[0], time.time() - 1)})
@@ -808,13 +841,14 @@ def main(scratch, sha):
         ):
             setup_browser_tests(alice, bob, third)
             media_cancel(alice, bob, "hangup")
-            media_cancel(alice, bob, "logout", reopen_failures=reopen_failures)
+            media_cancel(alice, bob, "logout", same_document=True)
             permission_cases(alice, bob)
             link, room = room_from_ui(alice, bob)
             third_participant(third, alice, bob, link, room)
             alice.click("video")
             bob.click("video")
             observe_media(alice, bob)
+            active_guest_reopening(bob, room)
             controls(alice)
             alice.clean()
             bob.clean()
@@ -828,7 +862,6 @@ def main(scratch, sha):
             print("Hangup closed both peer connections, ended local tracks and revoked TURN access.", flush=True)
             peer_denials(alice, bob)
             stale_session(alice, bob, clock)
-    require(not reopen_failures, "; ".join(reopen_failures))
     print("IAC-01 automated synthetic browser acceptance completed. Human conversation: NOT RUN.", flush=True)
 
 
