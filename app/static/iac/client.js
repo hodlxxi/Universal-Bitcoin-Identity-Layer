@@ -10,8 +10,10 @@
   let call;
   let generation = 0;
   let signing = false;
-  let acquiring = false;
+  let acquisition;
+  let blockedRoom;
   let locked = false;
+  let pendingTeardown;
   let inviteRefused = false;
   let notice = "";
   const $ = id => document.getElementById(id);
@@ -49,7 +51,7 @@
     $("cancel").hidden = !["ISSUED", "PENDING_CONSENT"].includes(state);
     $("media").hidden = !live.has(state);
     $("audio").hidden = $("video").hidden = Boolean(call);
-    $("audio").disabled = $("video").disabled = acquiring;
+    $("audio").disabled = $("video").disabled = Boolean(acquisition) || view.room === blockedRoom;
     $("mute").hidden = !call?.media.getAudioTracks().length;
     $("camera").hidden = !call?.media.getVideoTracks().length;
     $("status").textContent = notice || ({
@@ -70,6 +72,8 @@
 
   function stopMedia() {
     const prior = call;
+    blockedRoom = acquisition?.room || prior?.room || view.room || blockedRoom;
+    acquisition = undefined;
     call = undefined;
     if (prior) {
       prior.media.getTracks().forEach(track => track.stop());
@@ -208,21 +212,32 @@
   }
 
   async function startMedia(video) {
-    if (call || acquiring || !live.has(view.state)) return;
-    acquiring = true;
-    render();
     const room = view.room;
+    if (call || acquisition || !signedIn || !room || room === blockedRoom || !live.has(view.state)) return;
+    const attempt = {room, session: generation, csrf};
+    acquisition = attempt;
+    const ownsAcquisition = () => acquisition === attempt && signedIn && generation === attempt.session &&
+      csrf === attempt.csrf && view.room === room && room !== blockedRoom && live.has(view.state);
+    render();
     let media;
     try {
       const relay = await rpc("call/turn", {room});
+      if (!ownsAcquisition()) return;
       const config = peerConfig(relay);
+      let audioOnlyFallback = false;
       try { media = await navigator.mediaDevices.getUserMedia({audio: true, video}); }
       catch (error) {
+        if (!ownsAcquisition()) return;
         if (!video) throw error;
         media = await navigator.mediaDevices.getUserMedia({audio: true, video: false});
-        notice = "Camera unavailable. Continuing with audio.";
+        audioOnlyFallback = true;
       }
-      if (!media.getAudioTracks().length || view.room !== room) throw new Denied();
+      if (!ownsAcquisition()) {
+        media.getTracks().forEach(track => track.stop());
+        return;
+      }
+      if (!media.getAudioTracks().length) throw new Denied();
+      if (audioOnlyFallback) notice = "Camera unavailable. Continuing with audio.";
       const pc = new RTCPeerConnection(config);
       const connection = {
         pc, media, room, ack: 0, localSent: false, earlyLocal: [], earlyRemote: [],
@@ -246,13 +261,20 @@
         else void failCall("Local relay candidate limit reached.");
       };
       await rpc("call/status", {room, phase: "ready"});
+      if (!ownsAcquisition()) return;
     } catch (error) {
-      media?.getTracks().forEach(track => track.stop());
-      if (call) await failCall("Unable to start audio or relay signaling.");
-      else notice = error instanceof Denied ? "The authorized relay is unavailable." : "Microphone access is required to start audio.";
+      if (!ownsAcquisition()) return;
+      if (call && call.media === media) {
+        await failCall("Unable to start audio or relay signaling.");
+      } else {
+        media?.getTracks().forEach(track => track.stop());
+        notice = error instanceof Denied ? "The authorized relay is unavailable." : "Microphone access is required to start audio.";
+      }
     } finally {
-      acquiring = false;
-      render();
+      if (acquisition === attempt) {
+        acquisition = undefined;
+        render();
+      }
     }
   }
 
@@ -283,11 +305,12 @@
 
   async function tick() {
     view = await rpc("attempt/status", {});
-    if (!live.has(view.state)) {
-      if (call) {
-        stopMedia();
-        notice = "";
-      }
+    const mediaRoom = acquisition?.room || call?.room;
+    if (mediaRoom && (mediaRoom !== view.room || !live.has(view.state))) {
+      stopMedia();
+      notice = "";
+    }
+    if (!live.has(view.state) || view.room === blockedRoom) {
       render();
       return;
     }
@@ -331,24 +354,45 @@
           await tick();
           lastSuccess = performance.now();
         } catch (error) {
-          if (call && (error instanceof Denied || performance.now() - lastSuccess >= 60000)) {
+          if ((call || acquisition) && (error instanceof Denied || performance.now() - lastSuccess >= 60000)) {
             await failCall("The relay or signaling grant ended. Start with a new invitation.");
           }
-        } finally { locked = false; }
+        } finally { unlock(); }
       }
       if (signedIn && generation === mine) setTimeout(loop, 1400);
     };
     setTimeout(loop, 1400);
   }
 
-  function action(fn) {
-    return async () => {
+  function unlock() {
+    locked = false;
+    const next = pendingTeardown;
+    pendingTeardown = undefined;
+    if (next) void next();
+  }
+
+  function action(fn, {endsMedia = false} = {}) {
+    return () => {
+      const room = view.room;
+      const session = generation;
+      const run = async () => {
+        if (endsMedia && session !== generation) return;
+        locked = true;
+        notice = "";
+        try { await fn(room); }
+        catch { notice = "This action is unavailable."; }
+        finally { render(); unlock(); }
+      };
+      if (endsMedia) {
+        stopMedia();
+        render();
+        if (locked) {
+          pendingTeardown = run;
+          return;
+        }
+      }
       if (locked) return;
-      locked = true;
-      notice = "";
-      try { await fn(); }
-      catch { notice = "This action is unavailable."; }
-      finally { locked = false; render(); }
+      return run();
     };
   }
 
@@ -372,20 +416,17 @@
     });
     $("audio").onclick = () => { void startMedia(false); };
     $("video").onclick = () => { void startMedia(true); };
-    $("hangup").onclick = action(async () => {
-      const room = view.room;
-      stopMedia();
+    $("hangup").onclick = action(async room => {
       view = await rpc("call/hangup", {room, failed: false});
-    });
+    }, {endsMedia: true});
     $("logout").onclick = action(async () => {
-      stopMedia();
       await rpc("auth/logout", {});
       signedIn = false;
       view = {};
       csrf = undefined;
       generation++;
       await start();
-    });
+    }, {endsMedia: true});
     $("mute").onclick = () => {
       const track = call?.media.getAudioTracks()[0];
       if (track) track.enabled = !track.enabled;

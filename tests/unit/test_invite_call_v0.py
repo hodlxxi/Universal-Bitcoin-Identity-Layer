@@ -133,3 +133,33 @@ vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), {
 assert.deepEqual(steps, [["history", "/invite"], ["listener", "DOMContentLoaded"]]);
 """
     subprocess.run(["node", "-e", harness, str(client)], capture_output=True, check=True, timeout=10)
+
+
+@pytest.mark.parametrize(
+    "ordering",
+    [
+        "hangup-success",
+        "hangup-failure",
+        "logout-success",
+        "logout-failure",
+        "turn-cancelled",
+        "no-fallback-after-cancel",
+        "fallback-cancelled",
+        "remote-end",
+        "session-loss",
+        "signaling-denial",
+        "busy-hangup",
+        "stale-ready-rejection",
+        "audio-success",
+        "audio-fallback-success",
+    ],
+)
+def test_client_cancels_obsolete_media_acquisition(ordering):
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        ["node", str(root / "tests/fixtures/iac_media_cancellation.cjs"), ordering],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
