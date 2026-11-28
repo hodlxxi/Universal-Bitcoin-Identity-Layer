@@ -307,9 +307,16 @@ class Browser:
         self.cdp("Page.enable")
         self.cdp("Network.enable")
         self.navigate("chrome://sandbox/")
-        sandbox = wait_for("Chrome sandbox status unavailable", lambda: self.js("document.body?.innerText"))
         labels = ("PID namespaces", "Network namespaces", "Seccomp-BPF sandbox")
-        require(all(re.search(rf"(?im)^{label}[ \t]+Yes\s*$", sandbox) for label in labels), "Chrome sandbox inactive")
+        sandbox_cells = """Object.fromEntries([...document.querySelectorAll("tr")]
+          .filter(row => row.cells.length === 2)
+          .map(row => [...row.cells].map(cell => cell.textContent.trim())))"""
+        sandbox = wait_for(
+            "Chrome sandbox diagnostics did not render the required status rows",
+            lambda: self.sandbox_status(sandbox_cells, labels),
+        )
+        print(f"{label} Chrome sandbox report: {json.dumps(sandbox)}", flush=True)
+        require(all(value == "Yes" for value in sandbox.values()), "Chrome sandbox inactive on the hosted runner")
         version = self.debug_json(port, "/json/version")["Browser"]
         require(re.fullmatch(r"(?:Headless)?Chrome/\d+(?:\.\d+){3}", version), "Unexpected browser distribution")
         print(f"{label}: {version}; PID and network namespaces and Seccomp-BPF all active.", flush=True)
@@ -318,6 +325,12 @@ class Browser:
             "Page.addScriptToEvaluateOnNewDocument",
             source=f"{source}\ninstallIacBrowserHarness(" f"{json.dumps(ORIGIN)}, {json.dumps(self.subject)});",
         )
+
+    def sandbox_status(self, expression, labels):
+        rows = self.js(expression)
+        if rows and all(name in rows for name in labels):
+            return {name: rows[name] if rows[name] in {"Yes", "No"} else "Unknown" for name in labels}
+        return None
 
     @staticmethod
     def debug_json(port, path):
@@ -360,7 +373,7 @@ class Browser:
         )
 
     def permission(self, audio, video):
-        for name, setting in (("audioCapture", audio), ("videoCapture", video)):
+        for name, setting in (("microphone", audio), ("camera", video)):
             self.cdp("Browser.setPermission", permission={"name": name}, setting=setting, origin=ORIGIN)
 
     def status(self):
