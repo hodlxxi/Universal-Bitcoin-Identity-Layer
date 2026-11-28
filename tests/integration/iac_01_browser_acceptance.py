@@ -196,10 +196,16 @@ def runtime(accounts, tls, settings, clock):
             worker.join(timeout=5)
 
 
+def client_tls(ca=None):
+    context = ssl.create_default_context(cafile=str(ca) if ca else None)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
 def inspect_tls(ca):
     for context, hostname in (
-        (ssl.create_default_context(), HOST),
-        (ssl.create_default_context(cafile=str(ca)), "iac-wrong-host.test"),
+        (client_tls(), HOST),
+        (client_tls(ca), "iac-wrong-host.test"),
     ):
         try:
             with socket.create_connection(("127.0.0.1", PORT), timeout=4) as connection:
@@ -208,7 +214,7 @@ def inspect_tls(ca):
         except ssl.SSLCertVerificationError:
             pass
     with socket.create_connection(("127.0.0.1", PORT), timeout=4) as connection:
-        context = ssl.create_default_context(cafile=str(ca))
+        context = client_tls(ca)
         with context.wrap_socket(connection, server_hostname=HOST) as channel:
             channel.sendall(
                 f"GET /iac/assets/client.js HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nConnection: close\r\n\r\n".encode()
