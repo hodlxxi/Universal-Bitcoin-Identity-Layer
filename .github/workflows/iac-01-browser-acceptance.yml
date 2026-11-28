@@ -57,5 +57,5 @@ jobs:
           trap 'rm -rf -- "$iac_scratch"' EXIT
           sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child /bin/bash -euc '
             ip link set dev lo up
-            exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin +              PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$2" +              "$3" "$2/tests/integration/iac_01_browser_acceptance.py" "$4" "$5"
+            exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$2" "$3" "$2/tests/integration/iac_01_browser_acceptance.py" "$4" "$5"
           ' iac-test "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"
