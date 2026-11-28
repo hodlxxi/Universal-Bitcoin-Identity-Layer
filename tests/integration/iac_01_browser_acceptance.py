@@ -254,6 +254,8 @@ class Browser:
                     "--disable-background-networking",
                     "--no-proxy-server",
                     "--use-fake-device-for-media-stream",
+                    # The isolated VM exposes only lo. ICE and the app still accept relay candidates only.
+                    "--allow-loopback-in-peer-connection",
                     f"--host-resolver-rules=MAP {HOST} 127.0.0.1",
                     "about:blank",
                 ],
@@ -489,17 +491,25 @@ def signout(browser):
     wait_for("Logout did not return to the signed-out UI", lambda: browser.sees("#login"))
 
 
-def room_from_ui(alice, bob):
+def room_from_ui(alice, bob, *, reopen_failures=None):
     alice.click("issue")
     link = wait_for(
         "Invitation was not issued by the Full host", lambda: alice.js("document.querySelector('#link').value")
     )
     require(re.fullmatch(re.escape(ORIGIN) + r"/invite#[A-Za-z0-9_-]{43}", link), "Unexpected invitation format")
+    if bob.js("location.pathname") == "/invite":
+        if reopen_failures is not None:
+            bob.visit(link)
+            if bob.js("Boolean(location.hash)"):
+                reopen_failures.append("Same-document invitation reopening left the fragment unprocessed")
+                print("FAIL: Same-document invitation reopening left the fragment unprocessed.", flush=True)
+        # Each independent case signs in through a fresh preview document.
+        bob.visit()
     bob.visit(link)
+    require(not bob.js("location.hash || location.search"), "Invite fragment remained in browser history URL")
     token = link.split("#", 1)[1]
     bob.privacy(alice.subject, token)
     bob.sign()
-    require(not bob.js("location.hash || location.search"), "Invite fragment remained in browser history URL")
     require(not bob.state()["violations"], "Invite fragment was still present at request time")
     denied(bob.api("invite/issue"))
     bob.click("claim")
@@ -534,8 +544,8 @@ def closed(browser, *, expected_peer):
     )
 
 
-def media_cancel(alice, bob, action):
-    room_from_ui(alice, bob)
+def media_cancel(alice, bob, action, *, reopen_failures=None):
+    room_from_ui(alice, bob, reopen_failures=reopen_failures)
     bob.js("iacBrowserTest.hold()")
     bob.click("video")
     wait_for("Browser did not hold a real pending media result", lambda: bob.state()["pendingMedia"])
@@ -772,6 +782,7 @@ def main(scratch, sha):
     ca, tls = certificates(scratch)
     keys = tuple(PrivateKey() for _ in range(3))
     subjects = [key.public_key_xonly.format().hex() for key in keys]
+    reopen_failures = []
 
     def accounts():
         return SyntheticAccounts(subjects, {subjects[0]: evidence(subjects[0], time.time() - 1)})
@@ -780,16 +791,18 @@ def main(scratch, sha):
         alice, bob, third = (
             Browser(stack, scratch, ca, label, key) for label, key in zip(("Alice", "Bob", "Third"), keys)
         )
+        with runtime(accounts(), tls, preview.PreviewSettings(ORIGIN), time.time):
+            inspect_tls(ca)
+            unavailable_turn(alice, bob)
         clock = [0]
         secret = secrets.token_hex(32)
         with (
             turn_server(scratch, secret),
             runtime(accounts(), tls, preview.PreviewSettings(ORIGIN, RELAY, secret), lambda: time.time() + clock[0]),
         ):
-            inspect_tls(ca)
             setup_browser_tests(alice, bob, third)
             media_cancel(alice, bob, "hangup")
-            media_cancel(alice, bob, "logout")
+            media_cancel(alice, bob, "logout", reopen_failures=reopen_failures)
             permission_cases(alice, bob)
             link, room = room_from_ui(alice, bob)
             third_participant(third, alice, bob, link, room)
@@ -809,8 +822,7 @@ def main(scratch, sha):
             print("Hangup closed both peer connections, ended local tracks and revoked TURN access.", flush=True)
             peer_denials(alice, bob)
             stale_session(alice, bob, clock)
-        with runtime(accounts(), tls, preview.PreviewSettings(ORIGIN), time.time):
-            unavailable_turn(alice, bob)
+    require(not reopen_failures, "; ".join(reopen_failures))
     print("IAC-01 automated synthetic browser acceptance completed. Human conversation: NOT RUN.", flush=True)
 
 
