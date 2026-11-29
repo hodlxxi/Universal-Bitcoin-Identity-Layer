@@ -543,6 +543,24 @@ class Browser:
         for event in ("mousePressed", "mouseReleased"):
             self.cdp("Input.dispatchMouseEvent", type=event, x=x, y=y, button="left", clickCount=1)
 
+    def click_rpc(self, ident, endpoint):
+        # The UI ignores clicks while a heartbeat holds its action lock. Wait for a real UI request.
+        def requests():
+            return [row for row in self.state()["requests"] if row["path"] == "/iac/" + endpoint]
+
+        previous = len(requests())
+
+        def response():
+            rows = requests()
+            if len(rows) == previous:
+                self.click(ident)
+                return None
+            require(len(rows) == previous + 1, "UI action sent more than one request")
+            return rows[-1].get("status")
+
+        status = wait_for("UI action did not complete its request: " + ident, response)
+        require(status == 200, f"UI action {ident} returned HTTP {status}")
+
     def sign(self):
         self.click("login")
         unsigned = wait_for(
@@ -639,7 +657,7 @@ def signout(browser):
 
 
 def room_from_ui(alice, bob, *, same_document=False):
-    alice.click("issue")
+    alice.click_rpc("issue", "invite/issue")
     link = wait_for(
         "Invitation was not issued by the Full host", lambda: alice.js("document.querySelector('#link').value")
     )
@@ -663,7 +681,7 @@ def room_from_ui(alice, bob, *, same_document=False):
     bob.sign()
     require(not bob.state()["violations"], "Invite fragment was still present at request time")
     denied(bob.api("invite/issue"))
-    bob.click("claim")
+    bob.click_rpc("claim", "invite/claim")
     comparison = wait_for(
         "Host did not receive pending consent", lambda: alice.js("document.querySelector('#comparison').textContent")
     )
@@ -674,10 +692,10 @@ def room_from_ui(alice, bob, *, same_document=False):
     )
     status, attempt = bob.api("attempt/status")
     require(status == 200 and not attempt.get("room"), "A room existed before mutual consent")
-    alice.click("accept")
+    alice.click_rpc("accept", "attempt/consent")
     wait_for("Host consent did not register", lambda: alice.status() == "Waiting for the other person.")
     require(not bob.api("attempt/status")[1].get("room"), "One approval authorized a room")
-    bob.click("accept")
+    bob.click_rpc("accept", "attempt/consent")
     for browser in (alice, bob):
         wait_for("Mutual consent did not authorize media UI", lambda: browser.sees("#audio"))
     status, view = bob.api("attempt/status")
