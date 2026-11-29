@@ -40,15 +40,8 @@ jobs:
       - name: Provision disposable test tools
         shell: bash
         run: |
-          iac_sources="$RUNNER_TEMP/iac-ubuntu.sources"
-          cat > "$iac_sources" <<'EOF'
-          Types: deb
-          URIs: https://archive.ubuntu.com/ubuntu/
-          Suites: noble noble-updates noble-security
-          Components: main universe
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          iac_apt=(-o "Dir::Etc::sourcelist=$iac_sources" -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          iac_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          test -s /etc/apt/sources.list.d/ubuntu.sources
           test ! -e /run/systemd/system/coturn.service
           sudo systemctl mask --runtime coturn.service nginx.service
           sudo apt-get "${iac_apt[@]}" update -o APT::Update::Error-Mode=any
