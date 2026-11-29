@@ -35,6 +35,14 @@ cleanup() {
 }
 trap cleanup EXIT
 umask 077
+if [[ $mode == browser ]]; then
+    [[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]]
+    # Chrome's WebRTC resolver also needs the exact fixture hostname when DNS is disconnected.
+    printf '127.0.0.1 localhost\n::1 localhost\n%s call.hodlxxi.com\n' "$fixture" > "$work/hosts"
+    chmod 0644 "$work/hosts"
+    mount --bind "$work/hosts" /etc/hosts
+    mount -o remount,bind,ro /etc/hosts
+fi
 ip link set dev lo up
 ip addr add "$fixture/32" dev lo
 # Model independent browser sources while keeping all three profiles and the proxy on lo.
@@ -55,6 +63,10 @@ ip link add iac-edge type veth peer name iac-peer
 ip link set iac-peer netns "$other_namespace"
 ip addr add "$edge/29" dev iac-edge
 ip link set iac-edge up
+if [[ $mode == browser ]]; then
+    [[ $(getent ahostsv4 call.hodlxxi.com | awk '{print $1}' | sort -u) == "$fixture" ]] ||
+        fail 'browser namespace did not resolve the exact HTTPS and TURN hostname'
+fi
 in_peer() { nsenter --net -t "$other_namespace" -- "$@"; }
 in_peer ip link set lo up
 in_peer ip addr add "$peer/29" dev iac-peer
@@ -69,8 +81,10 @@ sed -e "s/VERIFIED_VPS_PUBLIC_IPV4/$fixture/g" -e "s/BETA_TURN_UID/$turn_uid/g" 
 nft -f - <<EOF
 table ip iac_fixture {
     counter third_ingress_denied {}
+    counter browser_turn_requests {}
     chain input {
         type filter hook input priority 0; policy drop;
+        iifname "lo" ip daddr $fixture udp dport 13478 counter name browser_turn_requests accept
         iifname "lo" accept
         iifname "iac-edge" ip saddr $peer ip daddr $fixture udp dport 13478 accept
         iifname "iac-edge" ip saddr $third ip daddr $fixture udp dport 13478 counter name third_ingress_denied drop
@@ -153,11 +167,14 @@ if [[ $mode == browser ]]; then
     [[ -z $(listener) ]] || fail 'transport relay did not release its listener'
     start_relay
     before_replies=$(packets inet iac_call_beta listener_reply)
+    before_requests=$(packets ip iac_fixture browser_turn_requests)
     touch "$work/wire/turn-ready"
     if ! wait "$browser"; then
         browser=
         replies=$(packets inet iac_call_beta listener_reply)
-        printf 'Dedicated TURN listener sent %s replies during the failing browser run.\n' "$((replies - before_replies))"
+        requests=$(packets ip iac_fixture browser_turn_requests)
+        printf 'Dedicated TURN received %s local UDP packets and sent %s replies during the browser run.\n' \
+            "$((requests - before_requests))" "$((replies - before_replies))"
         fail 'browser matrix failed'
     fi
     browser=

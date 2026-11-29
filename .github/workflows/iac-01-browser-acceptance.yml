@@ -65,6 +65,6 @@ jobs:
         run: |
           iac_scratch=$(mktemp -d /tmp/iac-internet.XXXXXXXX)
           trap 'sudo rm -rf -- "$iac_scratch"' EXIT
-          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --mount --propagation private --fork --kill-child \
             /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" browser \
             "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"

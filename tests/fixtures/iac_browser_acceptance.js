@@ -34,7 +34,10 @@ function installIacBrowserHarness(origin, publicKey) {
       this.addEventListener("icecandidate", event => {
         if (event.candidate) entry.candidates.push(event.candidate.type);
       });
-      this.addEventListener("icecandidateerror", event => entry.errors.add(event.errorCode));
+      this.addEventListener("icecandidateerror", event => {
+        const cause = /dns|resolve|lookup/i.test(event.errorText) ? "resolution" : "other";
+        entry.errors.add(event.errorCode + ":" + cause);
+      });
     }
   };
 
