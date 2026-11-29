@@ -411,7 +411,9 @@ class Browser:
             urlsplit(uri).hostname == "127.0.0.1" and urlsplit(uri).port == port,
             "Chrome debugger is not loopback-only",
         )
-        self.socket = stack.enter_context(connect(uri, max_size=2**20))
+        # Chromium's local debugger can stay idle while another profile is gathering ICE.
+        # Each CDP operation still has its own bounded read timeout.
+        self.socket = stack.enter_context(connect(uri, max_size=2**20, ping_interval=None, close_timeout=3))
         self.request_id = 0
         self.cdp("Page.enable")
         self.cdp("Network.enable")
@@ -959,13 +961,14 @@ def unreachable_internet_turn(alice, bob):
     for browser in (alice, bob):
         browser.permission("granted", "granted")
         browser.click("audio")
-    for browser in (alice, bob):
 
-        def gathered():
-            peers = browser.state()["peers"]
-            return peers[0] if peers and peers[0]["gathering"] == "complete" else None
+    def gathered():
+        reports = [browser.state()["peers"] for browser in (alice, bob)]
+        if all(len(peers) == 1 and peers[0]["gathering"] == "complete" for peers in reports):
+            return [peers[0] for peers in reports]
+        return None
 
-        peer = wait_for("Offline TURN negotiation did not finish gathering", gathered, timeout=50)
+    for peer in wait_for("Offline TURN negotiation did not finish gathering", gathered, timeout=70):
         require(
             peer["relayOnly"] and not peer["candidates"] and peer["state"] != "connected",
             "Offline TURN produced a fallback ICE path",
