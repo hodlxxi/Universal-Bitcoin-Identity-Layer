@@ -35,14 +35,6 @@ cleanup() {
 }
 trap cleanup EXIT
 umask 077
-if [[ $mode == browser ]]; then
-    [[ $(readlink /proc/self/ns/mnt) != "$(readlink /proc/1/ns/mnt)" ]]
-    # Chrome's WebRTC resolver also needs the exact fixture hostname when DNS is disconnected.
-    printf '127.0.0.1 localhost\n::1 localhost\n%s call.hodlxxi.com\n' "$fixture" > "$work/hosts"
-    chmod 0644 "$work/hosts"
-    mount --bind "$work/hosts" /etc/hosts
-    mount -o remount,bind,ro /etc/hosts
-fi
 ip link set dev lo up
 ip addr add "$fixture/32" dev lo
 # Model independent browser sources while keeping all three profiles and the proxy on lo.
@@ -63,10 +55,6 @@ ip link add iac-edge type veth peer name iac-peer
 ip link set iac-peer netns "$other_namespace"
 ip addr add "$edge/29" dev iac-edge
 ip link set iac-edge up
-if [[ $mode == browser ]]; then
-    [[ $(getent ahostsv4 call.hodlxxi.com | awk '{print $1}' | sort -u) == "$fixture" ]] ||
-        fail 'browser namespace did not resolve the exact HTTPS and TURN hostname'
-fi
 in_peer() { nsenter --net -t "$other_namespace" -- "$@"; }
 in_peer ip link set lo up
 in_peer ip addr add "$peer/29" dev iac-peer
@@ -92,7 +80,6 @@ table ip iac_fixture {
     chain output {
         type nat hook output priority dstnat; policy accept;
         ip daddr { $fixture, 11.77.0.2, 11.77.0.3, 11.77.0.4 } tcp dport 443 dnat to $fixture:18443
-        ip daddr { 11.77.0.2, 11.77.0.3, 11.77.0.4 } udp dport 13478 dnat to $fixture:13478
     }
 }
 EOF

@@ -13,16 +13,17 @@ from app.iac_internet_preview import synthetic_accounts
 from app.iac_preview import (
     INTERNET_ORIGIN,
     INTERNET_RELAY_PORTS,
-    INTERNET_TURN_URL,
     PreviewSettings,
     create_preview_app,
+    internet_turn_url,
     make_internet_preview_server,
 )
 from app.services.action_authorization import IdentityClass
 from app.services.invite_call_v0 import SyntheticAccounts, Unavailable, _validate_signal
 from tests.unit.test_invite_call_v0 import ICE, ORIGIN
 
-SETTINGS = PreviewSettings(INTERNET_ORIGIN, INTERNET_TURN_URL, "a" * 64, internet=True, relay_ipv4="11.77.0.1")
+TURN = "turn:11.77.0.1:13478?transport=udp"
+SETTINGS = PreviewSettings(INTERNET_ORIGIN, TURN, "a" * 64, internet=True, relay_ipv4="11.77.0.1")
 PROXY = {"iac.verified_unix_proxy": True}
 
 
@@ -35,9 +36,10 @@ PROXY = {"iac.verified_unix_proxy": True}
         {"origin": INTERNET_ORIGIN + ":443"},
         {"origin": INTERNET_ORIGIN + "/"},
         {"turn_url": None},
-        {"turn_url": "turn:11.77.0.1:13478?transport=udp"},
-        {"turn_url": INTERNET_TURN_URL.replace("13478", "3478")},
-        {"turn_url": INTERNET_TURN_URL.replace("udp", "tcp")},
+        {"turn_url": "turn:call.hodlxxi.com:13478?transport=udp"},
+        {"turn_url": internet_turn_url("11.77.0.2")},
+        {"turn_url": TURN.replace("13478", "3478")},
+        {"turn_url": TURN.replace("udp", "tcp")},
         {"turn_secret": ""},
         {"turn_secret": "x" * 64},
         {"relay_ipv4": None},
@@ -123,6 +125,16 @@ def test_internet_bootstrap_cookies_and_post_checks():
             ).status_code
             == 403
         )
+
+
+def test_internet_page_pins_only_its_validated_endpoint():
+    accounts = SyntheticAccounts([], {})
+    beta = create_preview_app(enabled=True, settings=SETTINGS, accounts=accounts)
+    page = beta.test_client().get("/invite", base_url=INTERNET_ORIGIN, environ_overrides=PROXY)
+    assert page.status_code == 200
+    assert f'data-turn-endpoint="{TURN}"' in page.text
+    loopback = create_preview_app(enabled=True, settings=PreviewSettings(ORIGIN), accounts=accounts)
+    assert "data-turn-endpoint" not in loopback.test_client().get("/", base_url=ORIGIN).text
 
 
 @pytest.mark.parametrize(

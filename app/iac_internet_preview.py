@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from app.iac_preview import INTERNET_ORIGIN, INTERNET_TURN_URL, PreviewSettings, make_internet_preview_server
+from app.iac_preview import INTERNET_ORIGIN, PreviewSettings, internet_turn_url, make_internet_preview_server
 from app.services.action_authorization import IdentityClass
 from app.services.current_entitlement_evidence import CONTRACT_VERSION, CurrentEntitlementEvidenceRecord
 from app.services.invite_call_v0 import SyntheticAccounts
@@ -46,12 +46,13 @@ def main():
     if os.getenv("IAC_INTERNET_PREVIEW") != "1" or os.geteuid() == 0:
         raise ValueError("explicit non-root Internet Preview required")
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
+    relay_ipv4 = os.environ["IAC_RELAY_IPV4"]
     settings = PreviewSettings(
         INTERNET_ORIGIN,
-        INTERNET_TURN_URL,
+        internet_turn_url(relay_ipv4),
         (credentials / "turn-secret").read_text(encoding="ascii").strip(),
         internet=True,
-        relay_ipv4=os.environ["IAC_RELAY_IPV4"],
+        relay_ipv4=relay_ipv4,
     )
     accounts = synthetic_accounts(json.loads((credentials / "synthetic-subjects").read_text(encoding="ascii")))
     with make_internet_preview_server(

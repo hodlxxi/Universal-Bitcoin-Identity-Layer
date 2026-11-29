@@ -254,7 +254,7 @@
     if (!Array.isArray(relay?.urls) || relay.urls.length !== 1) throw new Denied();
     const url = relay.urls[0];
     const allowed = location.origin === "https://call.hodlxxi.com"
-      ? url === "turn:call.hodlxxi.com:13478?transport=udp"
+      ? typeof url === "string" && url === document.body.dataset.turnEndpoint
       : /^turn:127(?:\.[0-9]{1,3}){3}:[0-9]+\?transport=udp$/.test(url);
     if (!allowed) throw new Denied();
     return {

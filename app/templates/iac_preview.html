@@ -7,7 +7,7 @@
   <script src="/iac/assets/client.js"></script>
   <link rel="stylesheet" href="/iac/assets/styles.css">
 </head>
-<body>
+<body{% if turn_endpoint %} data-turn-endpoint="{{ turn_endpoint }}"{% endif %}>
   <main>
     <h1>Invite &amp; Call</h1>
     <p>SYNTHETIC TEST MEMBERSHIP</p>

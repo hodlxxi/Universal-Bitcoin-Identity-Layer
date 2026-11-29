@@ -1028,7 +1028,7 @@ def main(scratch, sha, wire=None):
         if BETA:
             return preview.PreviewSettings(
                 ORIGIN,
-                preview.INTERNET_TURN_URL,
+                preview.internet_turn_url(ADDRESS),
                 secret,
                 internet=True,
                 relay_ipv4=ADDRESS,

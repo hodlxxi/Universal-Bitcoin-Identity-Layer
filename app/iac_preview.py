@@ -21,7 +21,6 @@ from app.services.invite_call_v0 import InviteCallStore, Unavailable
 PREAUTH = "__Host-iac_preauth"
 SESSION = "__Host-iac_session"
 INTERNET_ORIGIN = "https://call.hodlxxi.com"
-INTERNET_TURN_URL = "turn:call.hodlxxi.com:13478?transport=udp"
 INTERNET_RELAY_PORTS = (20000, 20015)
 MAX_REQUEST = 144 * 1024
 ASSETS = Path(__file__).with_name("static") / "iac"
@@ -30,6 +29,10 @@ CSP = (
     "img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'; "
     "frame-ancestors 'none'; form-action 'none'"
 )
+
+
+def internet_turn_url(relay_ipv4):
+    return f"turn:{relay_ipv4}:13478?transport=udp"
 
 
 @dataclass(frozen=True)
@@ -44,8 +47,8 @@ class PreviewSettings:
         if type(self.internet) is not bool:
             raise ValueError("explicit preview mode required")
         if self.internet:
-            if self.origin != INTERNET_ORIGIN or self.turn_url != INTERNET_TURN_URL:
-                raise ValueError("exact internet preview origin and UDP TURN endpoint required")
+            if self.origin != INTERNET_ORIGIN:
+                raise ValueError("exact internet preview origin required")
             if not isinstance(self.turn_secret, str) or not re.fullmatch(r"[0-9a-f]{64}", self.turn_secret):
                 raise ValueError("dedicated internet TURN secret required")
             if not isinstance(self.relay_ipv4, str):
@@ -53,6 +56,8 @@ class PreviewSettings:
             address = ipaddress.IPv4Address(self.relay_ipv4)
             if not address.is_global or address.is_multicast or address.is_reserved or str(address) != self.relay_ipv4:
                 raise ValueError("canonical global relay IPv4 required")
+            if self.turn_url != internet_turn_url(self.relay_ipv4):
+                raise ValueError("exact IPv4 UDP TURN endpoint required")
             return
         if self.relay_ipv4 is not None:
             raise ValueError("explicit relay IPv4 is restricted to the internet profile")
@@ -179,7 +184,7 @@ def create_preview_app(*, enabled=False, settings=None, accounts=None, clock=Non
     @app.get("/")
     @app.get("/invite")
     def page():
-        return render_template("iac_preview.html")
+        return render_template("iac_preview.html", turn_endpoint=settings.turn_url if settings.internet else None)
 
     @app.get("/iac/assets/<name>")
     def asset(name):
