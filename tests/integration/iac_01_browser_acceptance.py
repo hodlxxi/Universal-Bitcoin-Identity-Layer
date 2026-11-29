@@ -435,6 +435,7 @@ class Browser:
         if BETA:
             self.beta_credentials = BETA_CREDENTIALS[0 if label == "Alice" else 1]
             self.auth_attempt = None
+            self.prime_beta_auth = True
             self.cdp("Fetch.enable", handleAuthRequests=True, patterns=[{"urlPattern": ORIGIN + "/*"}])
 
     def sandbox_status(self, expression, labels):
@@ -510,6 +511,11 @@ class Browser:
         require(
             self.js("isSecureContext && location.origin") == ORIGIN, "Chrome preview origin is not a secure context"
         )
+        if BETA and self.prime_beta_auth:
+            require(self.auth_attempt is not None, "Browser did not authenticate through the beta vhost")
+            # Chrome caches HTTP auth for this protection space. Let all profiles poll independently.
+            self.cdp("Fetch.disable")
+            self.prime_beta_auth = False
 
     def permission(self, audio, video):
         for name, setting in (("microphone", audio), ("camera", video)):
@@ -921,6 +927,7 @@ def unreachable_internet_turn(alice, bob):
     alice.sign()
     room_from_ui(alice, bob)
     for browser in (alice, bob):
+        browser.permission("granted", "granted")
         browser.click("audio")
     for browser in (alice, bob):
 
