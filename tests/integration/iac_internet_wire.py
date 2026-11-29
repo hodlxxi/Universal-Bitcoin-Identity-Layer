@@ -163,11 +163,22 @@ def main(secret_file, address, edge, allowed, third):
                 recipient.receive(source, payload)
         # TURN permissions authorize IPs, so the independent UID firewall must enforce the port range.
         alice.send((address, 19999), b"dropped-off-range-fixture")
+        with (
+            closing(Allocation(allowed, address)) as second_alice,
+            closing(Allocation(allowed, address)) as second_bob,
+            closing(Allocation(allowed, address)) as excess,
+        ):
+            alice_code, second_a = second_alice.reserve(secret, 300, "synthetic-alice")
+            bob_code, second_b = second_bob.reserve(secret, 300, "synthetic-bob")
+            require(alice_code == bob_code == 200 and len({a, b, second_a, second_b}) == 4, "four grants must fit")
+            require(excess.reserve(secret, 300, "synthetic-excess")[0] == 486, "fifth allocation exceeded quota")
+            second_alice.release()
+            second_bob.release()
         alice.release()
         bob.release()
     print(
         "Wire gate: two exact bounded relay allocations exchanged 4/4 UDP payloads. "
-        "Invalid and expired credentials and unrelated peer permission denied."
+        "Four allocations fit; a fifth, invalid and expired credentials, and unrelated peer permissions were denied."
     )
 
 

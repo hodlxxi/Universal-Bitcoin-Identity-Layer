@@ -27,12 +27,14 @@ function installIacBrowserHarness(origin, publicKey) {
   window.RTCPeerConnection = class extends RTCPeerConnection {
     constructor(config) {
       super(config);
-      const entry = {pc: this, received: [], candidates: [], relayOnly: config.iceTransportPolicy === "relay"};
+      const entry = {pc: this, received: [], candidates: [], errors: new Set(),
+        relayOnly: config.iceTransportPolicy === "relay"};
       pcs.push(entry);
       this.addEventListener("track", event => entry.received.push(event.track));
       this.addEventListener("icecandidate", event => {
         if (event.candidate) entry.candidates.push(event.candidate.type);
       });
+      this.addEventListener("icecandidateerror", event => entry.errors.add(event.errorCode));
     }
   };
 
@@ -89,8 +91,8 @@ function installIacBrowserHarness(origin, publicKey) {
     state: () => ({
       acquisitions,
       pendingMedia: Boolean(release),
-      peers: pcs.map(({pc, received, candidates, relayOnly}) => ({
-        state: pc.connectionState, gathering: pc.iceGatheringState, candidates, relayOnly,
+      peers: pcs.map(({pc, received, candidates, relayOnly, errors}) => ({
+        state: pc.connectionState, gathering: pc.iceGatheringState, candidates, relayOnly, errors: [...errors],
         remote: received.map(track => ({kind: track.kind, state: track.readyState})),
       })),
       tracks: streams.flatMap(stream => stream.getTracks().map(track => ({

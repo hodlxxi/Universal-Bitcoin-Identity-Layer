@@ -115,19 +115,21 @@ if [[ $mode == browser ]]; then
     [[ -e $work/wire/start-turn ]] || fail 'browser did not complete its unavailable-relay check'
 fi
 
-printf 'Starting dedicated UDP relay inside the isolated network.\n'
-setpriv --reuid="$turn_uid" --regid="$turn_gid" --clear-groups /usr/bin/turnserver \
-    -c "$work/turn/turnserver.conf" >/dev/null 2>&1 &
-relay=$!
-for _ in {1..60}; do
-    kill -0 "$relay" 2>/dev/null || fail 'dedicated relay exited before opening its UDP listener'
-    if [[ $(ss -H -4lun 'sport = :13478' | awk '{print $4}' | sort -u) == "$fixture:13478" ]]; then
-        break
-    fi
-    sleep 0.1
-done
-[[ $(ss -H -4lun 'sport = :13478' | awk '{print $4}' | sort -u) == "$fixture:13478" ]] || fail 'unexpected IPv4 UDP relay listener'
-[[ -z $(ss -H -ltn 'sport = :13478') && -z $(ss -H -6lun 'sport = :13478') ]] || fail 'unexpected TCP or IPv6 relay listener'
+listener() { ss -H -4lun 'sport = :13478' | awk '{print $4}' | sort -u; }
+start_relay() {
+    printf 'Starting dedicated UDP relay inside the isolated network.\n'
+    setpriv --reuid="$turn_uid" --regid="$turn_gid" --clear-groups /usr/bin/turnserver \
+        -c "$work/turn/turnserver.conf" >/dev/null 2>&1 &
+    relay=$!
+    for _ in {1..60}; do
+        kill -0 "$relay" 2>/dev/null || fail 'dedicated relay exited before opening its UDP listener'
+        [[ $(listener) == "$fixture:13478" ]] && break
+        sleep 0.1
+    done
+    [[ $(listener) == "$fixture:13478" ]] || fail 'unexpected IPv4 UDP relay listener'
+    [[ -z $(ss -H -ltn 'sport = :13478') && -z $(ss -H -6lun 'sport = :13478') ]] || fail 'unexpected TCP or IPv6 relay listener'
+}
+start_relay
 
 in_peer runuser -u "$runner" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1 \
     "$python" "$repo/tests/integration/iac_internet_wire.py" "$work/wire/secret" "$fixture" "$edge" "$peer" "$third"
@@ -144,8 +146,20 @@ relay_packets=$(packets inet iac_call_beta relay_local)
 printf 'Namespace firewall verified: third source, external allocation ingress, and off-range egress denied; %s local relay packets.\n' "$relay_packets"
 
 if [[ $mode == browser ]]; then
+    # Coturn can retain reservations after Refresh(0). Give browsers a fresh one-call window.
+    kill "$relay"
+    wait "$relay" || true
+    relay=
+    [[ -z $(listener) ]] || fail 'transport relay did not release its listener'
+    start_relay
+    before_replies=$(packets inet iac_call_beta listener_reply)
     touch "$work/wire/turn-ready"
-    wait "$browser"
+    if ! wait "$browser"; then
+        browser=
+        replies=$(packets inet iac_call_beta listener_reply)
+        printf 'Dedicated TURN listener sent %s replies during the failing browser run.\n' "$((replies - before_replies))"
+        fail 'browser matrix failed'
+    fi
     browser=
     final_packets=$(packets inet iac_call_beta relay_local)
     [[ $final_packets -gt $relay_packets ]]
