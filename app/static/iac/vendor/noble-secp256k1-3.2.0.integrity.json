@@ -1,0 +1,20 @@
+{
+  "package": "@noble/secp256k1",
+  "version": "3.2.0",
+  "license": "MIT",
+  "tarball": "https://registry.npmjs.org/@noble/secp256k1/-/secp256k1-3.2.0.tgz",
+  "integrity": "sha512-Z3ZAWOTxJ0EuTuZTi7Y69iK7GgrLHh8sgm45lVDhg/b3Nk1TpAiKhick2KkZisHuupeepSkyIydN/J459SdX1w==",
+  "registrySigningKey": "SHA256:DhQ8wR5APBvFHLF/+Tc+AYvPOdTpcIDqOhxsBHRwC7U",
+  "attestations": "https://registry.npmjs.org/-/npm/v1/attestations/@noble%2fsecp256k1@3.2.0",
+  "sourceCommit": "04c95fb63085e862a14616ce5b86549fea56191c",
+  "sourceRef": "refs/tags/3.2.0",
+  "signerIdentity": "https://github.com/paulmillr/jsbt/.github/workflows/release.yml@84f47b72e990ae11999fbe06c3efa449e943de60",
+  "verifiedWith": [
+    "npm audit signatures (10.9.4)",
+    "gh attestation verify (2.97.0)"
+  ],
+  "filesSha256": {
+    "noble-secp256k1-3.2.0.mjs": "ba5aadb469e9208f2da1c9878ab6bb93d2c894f84e6c7ebf9dbf9462741b9fb7",
+    "noble-secp256k1-LICENSE": "394c2e6e5552e5dba202bee6390b9d6aa2754d657f5b9869e83b3d265a315501"
+  }
+}

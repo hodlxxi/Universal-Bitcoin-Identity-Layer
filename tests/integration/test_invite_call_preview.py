@@ -46,13 +46,14 @@ class Clock:
 
 
 class Peer:
-    def __init__(self, client, clock):
+    def __init__(self, client, clock, origin=ORIGIN):
         self.client = client
         self.clock = clock
+        self.origin = origin
         self.csrf = None
 
     def boot(self):
-        response = self.client.get("/iac/bootstrap", base_url=ORIGIN)
+        response = self.client.get("/iac/bootstrap", base_url=self.origin)
         assert response.status_code == 200
         self.csrf = response.json["csrf"]
         return response
@@ -62,11 +63,12 @@ class Peer:
             self.clock.advance(0.6)
         response = self.client.post(
             "/iac/" + path,
-            base_url=ORIGIN,
-            headers={"Origin": ORIGIN, "X-IAC-CSRF": self.csrf or ""},
+            base_url=self.origin,
+            headers={"Origin": self.origin, "X-IAC-CSRF": self.csrf or ""},
             json={} if data is None else data,
         )
-        assert response.status_code == expected, path
+        if expected is not None:
+            assert response.status_code == expected, path
         assert response.headers["Cache-Control"] == "no-store"
         return response
 

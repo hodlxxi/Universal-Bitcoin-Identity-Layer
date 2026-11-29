@@ -42,10 +42,13 @@ class PreviewSettings:
     turn_secret: str | None = None
     internet: bool = False
     relay_ipv4: str | None = None
+    mobile_enrollment: bool = False
 
     def validate(self):
         if type(self.internet) is not bool:
             raise ValueError("explicit preview mode required")
+        if type(self.mobile_enrollment) is not bool or (self.mobile_enrollment and not self.internet):
+            raise ValueError("mobile enrollment requires the Internet Preview")
         if self.internet:
             if self.origin != INTERNET_ORIGIN:
                 raise ValueError("exact internet preview origin required")
@@ -125,7 +128,14 @@ def create_preview_app(*, enabled=False, settings=None, accounts=None, clock=Non
     overrides = {name: value for name, value in (("clock", clock), ("elapsed", elapsed)) if value is not None}
     if settings.internet:
         overrides.update(relay_ipv4=settings.relay_ipv4, relay_ports=INTERNET_RELAY_PORTS)
-    store = InviteCallStore(settings.origin, accounts, settings.turn_url, settings.turn_secret, **overrides)
+    store = InviteCallStore(
+        settings.origin,
+        accounts,
+        settings.turn_url,
+        settings.turn_secret,
+        mobile_enrollment=settings.mobile_enrollment,
+        **overrides,
+    )
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=MAX_REQUEST, PROPAGATE_EXCEPTIONS=False)
     app.extensions["iac_store"] = store
@@ -184,11 +194,16 @@ def create_preview_app(*, enabled=False, settings=None, accounts=None, clock=Non
     @app.get("/")
     @app.get("/invite")
     def page():
-        return render_template("iac_preview.html", turn_endpoint=settings.turn_url if settings.internet else None)
+        return render_template(
+            "iac_preview.html",
+            turn_endpoint=settings.turn_url if settings.internet else None,
+            mobile_enrollment=settings.mobile_enrollment,
+        )
 
-    @app.get("/iac/assets/<name>")
+    @app.get("/iac/assets/<path:name>")
     def asset(name):
-        if name not in ("client.js", "styles.css"):
+        mobile_assets = ("local_signer.mjs", "vendor/noble-secp256k1-3.2.0.mjs")
+        if name not in ("client.js", "styles.css") and not (settings.mobile_enrollment and name in mobile_assets):
             return deny(404)
         return send_from_directory(ASSETS, name, conditional=False)
 
@@ -220,6 +235,8 @@ def create_preview_app(*, enabled=False, settings=None, accounts=None, clock=Non
         ("call/hangup", store.hangup, {"room", "failed"}, False),
         ("auth/logout", store.logout, set(), False),
     )
+    if settings.mobile_enrollment:
+        routes += (("auth/enroll/challenge", store.enrollment_challenge, {"pubkey"}, True),)
 
     def endpoint(handler, fields, before_login):
         def respond():

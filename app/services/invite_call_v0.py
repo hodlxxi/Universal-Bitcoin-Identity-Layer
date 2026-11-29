@@ -7,7 +7,7 @@ import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from coincurve import PublicKeyXOnly
@@ -108,6 +108,7 @@ class Session:
     csrf: str = field(default_factory=_opaque)
     invite: bytes | None = None
     rate: Budget = field(default_factory=Budget)
+    temporary: bool = False
 
 
 @dataclass
@@ -179,6 +180,7 @@ class InviteCallStore:
         *,
         relay_ipv4=None,
         relay_ports=(1024, 65535),
+        mobile_enrollment=False,
         clock=time.time,
         elapsed=time.monotonic,
     ):
@@ -187,6 +189,7 @@ class InviteCallStore:
         self.origin = origin
         self.verify_url = origin + "/iac/auth/verify"
         self.accounts = accounts
+        self.mobile_enrollment = mobile_enrollment
         self.turn_url = turn_url
         self.relay_address = relay_ipv4 if relay_ipv4 is not None else (turn_url.split(":")[1] if turn_url else None)
         self.relay_ports = relay_ports
@@ -206,6 +209,11 @@ class InviteCallStore:
         session = self.sessions.get(generation)
         if session is None or now >= min(session.expires, session.seen + 1800):
             return None
+        if session.temporary:
+            invite = self.invites.get(session.invite)
+            if invite is None or invite.receiver != generation or invite.ended_at is not None:
+                return None
+            return session
         try:
             self.accounts.active(session.subject)
         except EntitlementDenied:
@@ -213,6 +221,8 @@ class InviteCallStore:
         return session
 
     def _full(self, session):
+        if session.temporary:
+            raise Unavailable()
         try:
             verdict = self.entitlement(session.subject)
         except (EntitlementDenied, EntitlementUnavailable):
@@ -232,6 +242,9 @@ class InviteCallStore:
         invite.approvals.clear()
         if invite.token_state != "CONSUMED":
             invite.token_state = state if state in ("DECLINED", "EXPIRED") else "REVOKED"
+        receiver = self.sessions.get(invite.receiver)
+        if receiver is not None and receiver.temporary:
+            del self.sessions[invite.receiver]
 
     def _prune_preauth(self, now):
         for digest, ctx in tuple(self.preauth.items()):
@@ -265,6 +278,9 @@ class InviteCallStore:
             self.global_rate.take(self.elapsed(), 96)
             session = self._session(_digest(bearer), now)
             if session:
+                if session.temporary:
+                    # Only the document receiving verification can obtain this generation's CSRF.
+                    return {"authenticated": False, "temporary_locked": True}, None
                 return {"authenticated": True, "csrf": session.csrf}, None
             self._prune_preauth(now)
             pre = self.preauth.get(_digest(preauth))
@@ -306,7 +322,13 @@ class InviteCallStore:
 
     def prepare(self, ctx, data, now, elapsed):
         digest = _digest(data["token"])
-        self._issued(digest, now)
+        try:
+            self._issued(digest, now)
+        except Unavailable:
+            if self.mobile_enrollment:
+                ctx.invite = None
+                ctx.challenge = None
+            raise
         if ctx.invite != digest:
             ctx.challenge = None
         ctx.invite = digest
@@ -314,11 +336,23 @@ class InviteCallStore:
 
     def challenge(self, ctx, data, now, elapsed):
         subject = _curve_key(data["pubkey"])
+        purpose = "invitee" if ctx.invite is not None else "host"
+        return self._new_challenge(ctx, subject, now, purpose)
+
+    def enrollment_challenge(self, ctx, data, now, elapsed):
+        if not self.mobile_enrollment or ctx.invite is None:
+            raise Unavailable()
+        subject = _curve_key(data["pubkey"])
+        if subject in self.accounts.subjects:
+            raise Unavailable()
+        _, now = self._claimable(ctx.invite, subject, now)
+        return self._new_challenge(ctx, subject, now, "enrollment")
+
+    def _new_challenge(self, ctx, subject, now, purpose):
         expiry = min(now + 120, ctx.expires)
         if ctx.invite is not None:
             expiry = min(expiry, self._issued(ctx.invite, now).expires)
         nonce = "HODLXXI:IAC:LOGIN:V0:" + secrets.token_hex(32)
-        purpose = "invitee" if ctx.invite is not None else "host"
         ctx.challenge = Challenge(nonce, subject, now, expiry, ctx.invite, purpose)
         return {"challenge": nonce, "url": self.verify_url, "created_at": int(now)}
 
@@ -326,7 +360,12 @@ class InviteCallStore:
         proof, challenge = data["event"], ctx.challenge
         if challenge is None or now >= challenge.expires or challenge.invite != ctx.invite:
             raise Unavailable()
-        if challenge.purpose != ("invitee" if ctx.invite is not None else "host"):
+        enrolling = challenge.purpose == "enrollment"
+        if enrolling:
+            if not self.mobile_enrollment or ctx.invite is None:
+                raise Unavailable()
+            ctx.challenge = None
+        elif challenge.purpose != ("invitee" if ctx.invite is not None else "host"):
             raise Unavailable()
         if (
             type(proof) is not dict
@@ -358,6 +397,8 @@ class InviteCallStore:
         now = self.clock()
         if now >= challenge.expires or len(self.sessions) >= MAX_CONTEXTS:
             raise Unavailable()
+        if enrolling:
+            return self._enroll(challenge, now)
         if ctx.invite is not None:
             self._issued(ctx.invite, now)
         try:
@@ -369,6 +410,25 @@ class InviteCallStore:
         session = Session(generation, challenge.subject, now, now + 28800, now, ctx.invite)
         self.sessions[generation] = session
         return {"authenticated": True, "csrf": session.csrf}, bearer
+
+    def _enroll(self, challenge, now):
+        if challenge.subject in self.accounts.subjects or any(session.temporary for session in self.sessions.values()):
+            raise Unavailable()
+        invite, now = self._claimable(challenge.invite, challenge.subject, now)
+        if now >= challenge.expires:
+            raise Unavailable()
+        bearer = _opaque()
+        generation = _digest(bearer)
+        if generation in self.sessions:
+            raise Unavailable()
+        session = Session(generation, challenge.subject, now, now + 28800, now, challenge.invite, temporary=True)
+        claimed = replace(invite)
+        self._record_claim(claimed, session, now)
+        result = {"authenticated": True, "csrf": session.csrf, "temporary": True}
+        # All checks and fallible claim preparation precede publication under the request lock.
+        self.sessions[generation] = session
+        self.invites[challenge.invite] = claimed
+        return result, bearer
 
     def issue(self, session, data, now, elapsed):
         prior = self.invites.get(session.invite)
@@ -387,23 +447,35 @@ class InviteCallStore:
         previous = self.invites.get(session.invite)
         if previous is not None and previous.receiver == session.generation:
             return self._view(previous, session)
-        invite = self._issued(session.prepared, now)
+        invite, now = self._claimable(session.prepared, session.subject, now)
+        if self._session(session.generation, now) is None:
+            raise Unavailable()
+        self._record_claim(invite, session, now)
+        return self._view(invite, session)
+
+    def _claimable(self, digest, subject, now):
+        invite = self._issued(digest, now)
         issuer = self._session(invite.issuer, now)
-        if issuer is None or issuer.subject == session.subject:
+        if issuer is None or issuer.subject == subject:
             raise Unavailable()
         self._full(issuer)
         now = self.clock()
-        self._issued(session.prepared, now)
-        if self._session(invite.issuer, now) is None or self._session(session.generation, now) is None:
+        self._issued(digest, now)
+        if self._session(invite.issuer, now) is None:
             raise Unavailable()
+        return invite, now
+
+    @staticmethod
+    def _record_claim(invite, session, now):
+        attempt = _opaque()
+        comparison = f"{secrets.randbelow(1_000_000):06d}"
         invite.receiver = session.generation
-        invite.attempt = _opaque()
-        invite.comparison = f"{secrets.randbelow(1_000_000):06d}"
+        invite.attempt = attempt
+        invite.comparison = comparison
         invite.token_state = "CLAIMED"
         invite.state = "PENDING_CONSENT"
         invite.deadline = min(invite.expires, now + 300)
         session.invite = session.prepared
-        return self._view(invite, session)
 
     def _current(self, session):
         invite = self.invites.get(session.invite)

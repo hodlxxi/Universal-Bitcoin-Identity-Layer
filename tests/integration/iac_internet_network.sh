@@ -14,7 +14,7 @@ repo=$3
 python=$4
 work=$5
 candidate=${6:-}
-[[ $mode == browser || $mode == wire ]]
+[[ $mode == browser || $mode == mobile || $mode == wire ]]
 [[ $(id -u "$runner") != 0 && -d $work ]]
 turn_uid=$(id -u nobody)
 turn_gid=$(id -g nobody)
@@ -100,10 +100,10 @@ chown "$turn_uid:$turn_gid" "$work/turn/turnserver.conf"
 chmod 0711 "$work"
 runuser -u nobody -- test -r "$work/turn/turnserver.conf" || fail 'dedicated relay UID cannot read its scratch config'
 
-if [[ $mode == browser ]]; then
+if [[ $mode != wire ]]; then
     runuser -u "$runner" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
         PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH="$repo" "$python" \
-        "$repo/tests/integration/iac_01_browser_acceptance.py" "$work/chrome" "$candidate" "$work/wire" &
+        "$repo/tests/integration/iac_01_browser_acceptance.py" "$work/chrome" "$candidate" "$work/wire" "$mode" &
     browser=$!
     for _ in {1..950}; do
         [[ -e $work/wire/start-turn ]] && break
@@ -113,7 +113,7 @@ if [[ $mode == browser ]]; then
         fi
         sleep 0.1
     done
-    [[ -e $work/wire/start-turn ]] || fail 'browser did not complete its unavailable-relay check'
+    [[ -e $work/wire/start-turn ]] || fail 'browser did not finish its initial isolated checks'
 fi
 
 listener() { ss -H -4lun 'sport = :13478' | awk '{print $4}' | sort -u; }
@@ -146,7 +146,7 @@ relay_packets=$(packets inet iac_call_beta relay_local)
 [[ $relay_packets -gt 0 ]]
 printf 'Namespace firewall verified: third source, external allocation ingress, and off-range egress denied; %s local relay packets.\n' "$relay_packets"
 
-if [[ $mode == browser ]]; then
+if [[ $mode != wire ]]; then
     # Coturn can retain reservations after Refresh(0). Give browsers a fresh one-call window.
     kill "$relay"
     wait "$relay" || true

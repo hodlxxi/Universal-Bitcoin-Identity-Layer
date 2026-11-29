@@ -7,12 +7,16 @@
   <script src="/iac/assets/client.js"></script>
   <link rel="stylesheet" href="/iac/assets/styles.css">
 </head>
-<body{% if turn_endpoint %} data-turn-endpoint="{{ turn_endpoint }}"{% endif %}>
+<body{% if turn_endpoint %} data-turn-endpoint="{{ turn_endpoint }}"{% endif %}{% if mobile_enrollment %} data-mobile-enrollment="true"{% endif %}>
   <main>
     <h1>Invite &amp; Call</h1>
     <p>SYNTHETIC TEST MEMBERSHIP</p>
     <p id="status" role="status" aria-live="polite">Starting preview…</p>
     <button id="login" hidden>Use Existing Key</button>
+    {% if mobile_enrollment %}
+    <p id="mobile-warning" hidden>Closing or reloading this page loses this temporary identity. If you’ve claimed the invite, ask the host for a new one.</p>
+    <button id="mobile-login" aria-describedby="mobile-warning" hidden>Create temporary identity and claim invite</button>
+    {% endif %}
     <button id="issue" hidden>Create one-time invite</button>
     <button id="claim" hidden>Claim invite</button>
     <div id="invite-link" hidden>

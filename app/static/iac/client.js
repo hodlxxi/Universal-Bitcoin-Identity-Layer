@@ -9,6 +9,9 @@
   let ready = false;
   let signing = false;
   let verifying = false;
+  let localAttempt;
+  let temporaryGuest = false;
+  let temporaryClosed = false;
   let invitation = "";
   let inviteVersion = 0;
   let preparing = false;
@@ -25,6 +28,7 @@
   let inviteNotice = openInvite;
   const $ = id => document.getElementById(id);
   const live = new Set(["AUTHORIZED", "CONNECTING", "CONNECTED"]);
+  const temporaryEnded = "Temporary identity unavailable in this page. Ask for a new invitation.";
 
   class Denied extends Error {
     constructor(status) {
@@ -105,9 +109,13 @@
 
   function render() {
     if (!ready) return;
-    const state = view.state;
+    const state = temporaryClosed ? undefined : view.state;
     $("login").hidden = signedIn || Boolean(inviteNotice);
     $("login").disabled = signing || !csrf;
+    if ($("mobile-login") && $("mobile-warning")) {
+      $("mobile-login").hidden = $("mobile-warning").hidden = !canEnroll();
+      $("mobile-login").disabled = signing;
+    }
     $("issue").hidden = !signedIn || Boolean(inviteNotice) || (state !== "IDLE" && (
       !view.host || !["ENDED", "DECLINED", "CANCELLED", "EXPIRED", "FAILED"].includes(state)
     ));
@@ -169,6 +177,10 @@
 
   async function start() {
     const result = await rpc("bootstrap");
+    if (result.temporary_locked || temporaryClosed) {
+      closeTemporary();
+      return;
+    }
     signedIn = result.authenticated;
     csrf = result.csrf;
     captureInvitation();
@@ -186,26 +198,61 @@
     render();
   }
 
-  async function login() {
+  function canEnroll() {
+    return document.body?.dataset.mobileEnrollment === "true" && location.pathname === "/invite" &&
+      inviteVersion > 0 && !temporaryClosed && !signedIn && !inviteNotice && Boolean(csrf);
+  }
+
+  function closeTemporary() {
+    stopMedia();
+    localAttempt?.signer?.dispose();
+    temporaryClosed = true;
+    temporaryGuest = false;
+    inviteUncertain = true;
+    invitation = "";
+    signedIn = false;
+    csrf = undefined;
+    view = {};
+    generation++;
+    inviteNotice = temporaryEnded;
+    render();
+  }
+
+  function revokeTemporary(token) {
+    void fetch("/iac/auth/logout", {
+      method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error", keepalive: true,
+      headers: {"Content-Type": "application/json", "X-IAC-CSRF": token}, body: "{}",
+    }).catch(() => {});
+  }
+
+  async function login(temporary = false) {
     captureInvitation();
-    if (signing || signedIn || inviteNotice || !csrf) return;
+    if (signing || signedIn || inviteNotice || !csrf || (temporary && !canEnroll())) return;
+    const attempt = temporary ? {} : null;
+    if (attempt) localAttempt = attempt;
     const version = inviteVersion;
     const current = () => {
       // Promise continuations can run before a queued hashchange event.
       captureInvitation();
-      return version === inviteVersion && !inviteNotice;
+      return version === inviteVersion && !inviteNotice && (!temporary || !temporaryClosed);
     };
     signing = true;
     render();
     try {
-      const signer = window.nostr;
-      if (!signer) {
+      const signer = temporary ? null : window.nostr;
+      if (!temporary && !signer) {
         notice = "An external NIP-07 test signer is required for this preview.";
         return;
       }
-      const pubkey = await signer.getPublicKey();
+      let pubkey;
+      if (temporary) {
+        const {createLocalSigner} = await import("./local_signer.mjs");
+        if (!current()) return;
+        attempt.signer = createLocalSigner();
+        pubkey = attempt.signer.pubkey;
+      } else pubkey = await signer.getPublicKey();
       if (!current()) return;
-      const issued = await rpc("auth/challenge", {pubkey});
+      const issued = await rpc(temporary ? "auth/enroll/challenge" : "auth/challenge", {pubkey});
       if (!current()) return;
       if (issued.url !== location.origin + "/iac/auth/verify" ||
           !/^HODLXXI:IAC:LOGIN:V0:[0-9a-f]{64}$/.test(issued.challenge)) throw new Denied();
@@ -216,7 +263,9 @@
       ));
       if (!current()) return;
       const id = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
-      const proof = await signer.signEvent(unsigned);
+      const proof = temporary
+        ? {id, ...unsigned, sig: await attempt.signer.signId(new Uint8Array(digest))}
+        : await signer.signEvent(unsigned);
       if (!current()) return;
       if (proof?.id !== id || proof.pubkey !== pubkey || proof.created_at !== issued.created_at ||
           proof.kind !== 22242 || proof.content !== "" || JSON.stringify(proof.tags) !== JSON.stringify(tags) ||
@@ -226,18 +275,29 @@
         id, pubkey, created_at: issued.created_at, kind: 22242, tags, content: "", sig: proof.sig,
       }});
       verifying = false;
+      if (temporary && !current()) {
+        if (result.temporary && result.csrf) revokeTemporary(result.csrf);
+        closeTemporary();
+        return;
+      }
+      if (temporary && (result.temporary !== true || result.authenticated !== true)) throw new Denied();
+      temporaryGuest = temporary;
       signedIn = result.authenticated;
       csrf = result.csrf;
       captureInvitation();
       // A submitted proof can only finish under its original binding.
       if (signedIn && version !== inviteVersion) refuseInvitation();
       notice = "";
-      view = await rpc("attempt/status", {});
+      const status = await rpc("attempt/status", {});
+      if (temporary && temporaryClosed) return;
+      view = status;
       schedule();
     } catch (error) {
       if (verifying && (!(error instanceof Denied) || error.status >= 500)) blockUncertainInvitation();
-      else if (current()) notice = "Unable to verify the test signer.";
+      else if (current()) notice = temporary ? "Unable to create a temporary identity." : "Unable to verify the test signer.";
     } finally {
+      attempt?.signer?.dispose();
+      if (localAttempt === attempt) localAttempt = undefined;
       verifying = false;
       signing = false;
       render();
@@ -387,7 +447,10 @@
   }
 
   async function tick() {
-    view = await rpc("attempt/status", {});
+    const session = generation;
+    const statusView = await rpc("attempt/status", {});
+    if (!signedIn || generation !== session) return;
+    view = statusView;
     const mediaRoom = acquisition?.room || call?.room;
     if (mediaRoom && (mediaRoom !== view.room || !live.has(view.state))) {
       stopMedia();
@@ -437,7 +500,9 @@
           await tick();
           lastSuccess = performance.now();
         } catch (error) {
-          if ((call || acquisition) && (error instanceof Denied || performance.now() - lastSuccess >= 60000)) {
+          if (temporaryGuest && error instanceof Denied && error.status === 403) {
+            closeTemporary();
+          } else if ((call || acquisition) && (error instanceof Denied || performance.now() - lastSuccess >= 60000)) {
             await failCall("The relay or signaling grant ended. Start with a new invitation.");
           }
         } finally { unlock(); }
@@ -481,7 +546,8 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     ready = true;
-    $("login").onclick = login;
+    $("login").onclick = () => login();
+    if ($("mobile-login")) $("mobile-login").onclick = () => login(true);
     $("issue").onclick = action(async () => {
       const result = await rpc("invite/issue", {});
       view = {state: "ISSUED"};
@@ -508,6 +574,10 @@
     }, {endsMedia: true});
     $("logout").onclick = action(async () => {
       await rpc("auth/logout", {});
+      if (temporaryGuest) {
+        closeTemporary();
+        return;
+      }
       signedIn = false;
       view = {};
       csrf = undefined;
@@ -525,7 +595,13 @@
       if (track) track.enabled = !track.enabled;
       $("camera").textContent = track?.enabled ? "Turn camera off" : "Turn camera on";
     };
-    addEventListener("pagehide", stopMedia);
+    addEventListener("pagehide", () => {
+      if (temporaryGuest || localAttempt) {
+        const token = temporaryGuest ? csrf : undefined;
+        closeTemporary();
+        if (token) revokeTemporary(token);
+      } else stopMedia();
+    });
     start().catch(() => { notice = "Preview unavailable."; render(); });
   }, {once: true});
 })();

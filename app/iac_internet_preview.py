@@ -47,12 +47,16 @@ def main():
         raise ValueError("explicit non-root Internet Preview required")
     credentials = Path(os.environ["CREDENTIALS_DIRECTORY"])
     relay_ipv4 = os.environ["IAC_RELAY_IPV4"]
+    enrollment = os.getenv("IAC_MOBILE_ENROLLMENT", "0")
+    if enrollment not in ("0", "1"):
+        raise ValueError("invalid mobile enrollment activation")
     settings = PreviewSettings(
         INTERNET_ORIGIN,
         internet_turn_url(relay_ipv4),
         (credentials / "turn-secret").read_text(encoding="ascii").strip(),
         internet=True,
         relay_ipv4=relay_ipv4,
+        mobile_enrollment=enrollment == "1",
     )
     accounts = synthetic_accounts(json.loads((credentials / "synthetic-subjects").read_text(encoding="ascii")))
     with make_internet_preview_server(

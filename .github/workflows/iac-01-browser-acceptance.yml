@@ -68,3 +68,11 @@ jobs:
           sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
             /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" browser \
             "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"
+      - name: Run extension-free mobile guest acceptance in disposable namespaces
+        shell: bash
+        run: |
+          iac_scratch=$(mktemp -d /tmp/iac-mobile.XXXXXXXX)
+          trap 'sudo rm -rf -- "$iac_scratch"' EXIT
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
+            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" mobile \
+            "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"

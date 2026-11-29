@@ -23,6 +23,7 @@ from websockets.sync.client import connect
 from werkzeug.serving import make_server
 
 import app.iac_preview as preview
+from app.auth_api_core import _nostr_event_id
 from app.services.invite_call_v0 import SyntheticAccounts
 from tests.integration.test_invite_call_preview import signer
 from tests.unit.test_invite_call_v0 import ORIGIN, RELAY, evidence
@@ -339,7 +340,7 @@ class Browser:
     def __init__(self, stack, scratch, ca, label, key):
         self.label = label
         self.key = key
-        self.subject = key.public_key_xonly.format().hex()
+        self.subject = key.public_key_xonly.format().hex() if key is not None else None
         home = scratch / label
         home.mkdir(mode=0o700)
         profile = home / "chrome"
@@ -404,6 +405,7 @@ class Browser:
             return None
 
         port = wait_for("Chrome did not initialize its loopback debugger", debugger_port)
+        self.debug_port = port
         targets = self.debug_json(port, "/json/list")
         target = next(item for item in targets if item["type"] == "page")
         uri = target["webSocketDebuggerUrl"]
@@ -976,6 +978,151 @@ def unreachable_internet_turn(alice, bob):
     print("Unreachable Internet TURN yielded no ICE candidates or fallback connection.")
 
 
+TEMPORARY_LOCKED = "Temporary identity unavailable in this page. Ask for a new invitation."
+
+
+def check_duplicate_guest_document(bob):
+    target = bob.cdp("Target.createTarget", url=ORIGIN + "/invite")["targetId"]
+    try:
+
+        def target_socket():
+            pages = Browser.debug_json(bob.debug_port, "/json/list")
+            return next((page["webSocketDebuggerUrl"] for page in pages if page["id"] == target), None)
+
+        uri = wait_for("Guest duplicate did not open a separate document", target_socket)
+        require(
+            urlsplit(uri).hostname == "127.0.0.1" and urlsplit(uri).port == bob.debug_port,
+            "Guest duplicate debugger escaped loopback",
+        )
+        with connect(uri, ping_interval=None, close_timeout=3) as socket:
+
+            def locked():
+                socket.send(
+                    json.dumps(
+                        {
+                            "id": 1,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": "document.querySelector('#status')?.textContent",
+                                "returnByValue": True,
+                            },
+                        }
+                    )
+                )
+                result = json.loads(socket.recv(timeout=4))
+                return result.get("result", {}).get("result", {}).get("value") == TEMPORARY_LOCKED
+
+            wait_for("Duplicate tab recovered temporary authority from its cookie", locked)
+    finally:
+        bob.cdp("Target.closeTarget", targetId=target)
+
+
+def mobile_browser_acceptance(alice, bob, third, allowlisted):
+    alice.visit()
+    alice.sign()
+    bob.cdp("Emulation.setDeviceMetricsOverride", width=390, height=844, deviceScaleFactor=2, mobile=True)
+    bob.visit()
+    require(not bob.sees("#mobile-login"), "An uninvited browser could create an identity")
+    alice.click_rpc("issue", "invite/issue")
+    link = wait_for(
+        "Full synthetic host did not issue a mobile link", lambda: alice.js("document.querySelector('#link').value")
+    )
+    bob.visit(link)
+    wait_for("Mobile invitation was not prepared", lambda: bob.sees("#mobile-login"))
+    require(
+        bob.js("typeof window.nostr === 'undefined' && location.hash === ''"), "Mobile signing boundary was bypassed"
+    )
+    bob.privacy(alice.subject, link.split("#", 1)[1])
+    bob.js("Object.defineProperty(crypto, 'getRandomValues', {value: undefined, configurable: true})")
+    bob.click("mobile-login")
+    wait_for(
+        "Missing secure randomness did not fail closed",
+        lambda: bob.status() == "Unable to create a temporary identity.",
+    )
+    require(bob.js("delete crypto.getRandomValues"), "Could not restore test browser randomness")
+    require(
+        not any(row["path"] == "/iac/auth/enroll/challenge" for row in bob.state()["requests"]),
+        "Missing browser crypto requested an enrollment challenge",
+    )
+    bob.click("mobile-login")
+    wait_for("Browser-local proof did not create a guest session", lambda: bob.sees("#logout"))
+    require(
+        [row["status"] for row in bob.state()["requests"] if row["path"] == "/iac/auth/verify"] == [200],
+        "Mobile browser did not submit exactly one accepted proof",
+    )
+    bob.check_cookie()
+    proof = bob.js("iacBrowserTest.localProof()")
+    require(
+        proof["pubkey"] not in allowlisted
+        and proof["id"] == _nostr_event_id(proof)
+        and proof["tags"][0] == ["u", ORIGIN + "/iac/auth/verify"]
+        and PublicKeyXOnly(bytes.fromhex(proof["pubkey"])).verify(
+            bytes.fromhex(proof["sig"]), bytes.fromhex(proof["id"])
+        ),
+        "Fresh in-browser BIP340 proof did not verify independently",
+    )
+    alice.privacy(proof["pubkey"])
+    comparison = wait_for(
+        "Mobile proof and claim were not committed together",
+        lambda: alice.js("document.querySelector('#comparison').textContent"),
+    )
+    require(comparison == bob.js("document.querySelector('#comparison').textContent"), "Mobile consent code mismatched")
+    check_duplicate_guest_document(bob)
+    third.visit(link)
+    third.privacy(proof["pubkey"], alice.subject, link.split("#", 1)[1])
+    wait_for("A third browser could reopen the claimed invitation", lambda: third.status() == "Invitation unavailable.")
+    denied(third.api("auth/verify", {"event": proof}))
+    third.clean()
+
+    alice.click_rpc("accept", "attempt/consent")
+    _, pending = alice.api("attempt/status")
+    require(pending["state"] == "PENDING_CONSENT" and "room" not in pending, "One approval authorized mobile media")
+    bob.click_rpc("accept", "attempt/consent")
+    wait_for("Mutual consent did not enable mobile media controls", lambda: bob.sees("#video"))
+    wait_for("Host did not observe mobile consent", lambda: alice.sees("#video"))
+    bob.permission("denied", "denied")
+    bob.click("video")
+    wait_for(
+        "Mobile microphone denial did not surface",
+        lambda: bob.status() == "Microphone access is required to start audio.",
+    )
+    state = bob.state()
+    require(
+        state["acquisitions"]
+        == [
+            {"video": True, "result": "NotAllowedError"},
+            {"video": False, "result": "NotAllowedError"},
+        ]
+        and not state["peers"]
+        and state["ready"] == 0,
+        "Denied mobile permissions started media",
+    )
+    for browser in (alice, bob):
+        browser.permission("granted", "granted")
+        browser.click("video")
+    observe_media(alice, bob)
+    controls(bob)
+    alice.clean()
+    bob.clean()
+    bob.js("""(() => {
+        iacBrowserTest.dropExitLogout();
+        dispatchEvent(new PageTransitionEvent("pagehide", {persisted:true}));
+        dispatchEvent(new PageTransitionEvent("pageshow", {persisted:true}));
+    })()""")
+    require(
+        closed(bob, expected_peer=True) and bob.state()["stoppedOnPagehide"] and not bob.sees("#video"),
+        "Page restoration resumed temporary media",
+    )
+    bob.cdp("Page.reload")
+    wait_for("Reload recovered a temporary guest", lambda: bob.status() == TEMPORARY_LOCKED)
+    denied(bob.api("attempt/status"))
+    alice.click_rpc("hangup", "call/hangup")
+    wait_for("Host media remained active after hangup", lambda: closed(alice, expected_peer=True))
+    print(
+        "Browser-local BIP340 verified without NIP-07; permissions, duplicate tab, page restoration, reload and teardown passed."
+    )
+
+
 def validate_checkout(scratch, sha):
     require(os.geteuid() != 0, "Browser gate must run under an unprivileged user")
     interfaces = {"lo", "iac-edge"} if BETA else {"lo"}
@@ -1000,6 +1147,8 @@ def validate_checkout(scratch, sha):
         "app/templates/iac_preview.html",
         "app/static/iac/client.js",
         "app/static/iac/styles.css",
+        "app/static/iac/local_signer.mjs",
+        "app/static/iac/vendor/noble-secp256k1-3.2.0.mjs",
     ):
         require(
             run_tool("git", "-C", ROOT, "show", f"{sha}:{filename}") == (ROOT / filename).read_bytes(),
@@ -1012,20 +1161,22 @@ def validate_checkout(scratch, sha):
     print(f"Application runtime SHA {sha}; verified source bytes; isolated namespace; unprivileged UID.", flush=True)
 
 
-def main(scratch, sha, wire=None):
+def main(scratch, sha, wire=None, mobile=False):
     global ORIGIN, HOST, PORT, ADDRESS, BETA, BETA_CREDENTIALS
     if wire is not None:
         BETA = True
         ORIGIN, HOST, PORT, ADDRESS = preview.INTERNET_ORIGIN, "call.hodlxxi.com", 443, "11.77.0.1"
         BETA_CREDENTIALS = tuple((name, secrets.token_hex(16)) for name in ("alice", "bob"))
+    require(not mobile or BETA, "Mobile browser gate requires the isolated Internet profile")
     os.umask(0o077)
     validate_checkout(scratch, sha)
     ca, tls = certificates(scratch)
     keys = tuple(PrivateKey() for _ in range(3))
     subjects = [key.public_key_xonly.format().hex() for key in keys]
+    allowlisted = subjects[:2] if mobile else subjects
 
     def accounts():
-        return SyntheticAccounts(subjects, {subjects[0]: evidence(subjects[0], time.time() - 1)})
+        return SyntheticAccounts(allowlisted, {subjects[0]: evidence(subjects[0], time.time() - 1)})
 
     def settings(secret):
         if BETA:
@@ -1035,6 +1186,7 @@ def main(scratch, sha, wire=None):
                 secret,
                 internet=True,
                 relay_ipv4=ADDRESS,
+                mobile_enrollment=mobile,
             )
         return preview.PreviewSettings(ORIGIN, RELAY, secret)
 
@@ -1044,8 +1196,9 @@ def main(scratch, sha, wire=None):
         return runtime(accounts(), tls, settings, clock)
 
     with ExitStack() as stack:
+        browser_keys = (keys[0], None, keys[2]) if mobile else keys
         alice, bob, third = (
-            Browser(stack, scratch, ca, label, key) for label, key in zip(("Alice", "Bob", "Third"), keys)
+            Browser(stack, scratch, ca, label, key) for label, key in zip(("Alice", "Bob", "Third"), browser_keys)
         )
         secret = (wire / "secret").read_text(encoding="ascii").strip() if wire else secrets.token_hex(32)
         inactive = settings(secret) if BETA else preview.PreviewSettings(ORIGIN)
@@ -1053,7 +1206,8 @@ def main(scratch, sha, wire=None):
             inspect_tls(ca)
             if BETA:
                 inspect_beta_proxy(ca)
-                unreachable_internet_turn(alice, bob)
+                if not mobile:
+                    unreachable_internet_turn(alice, bob)
             else:
                 unavailable_turn(alice, bob)
         if wire:
@@ -1064,6 +1218,10 @@ def main(scratch, sha, wire=None):
             ExitStack() if BETA else turn_server(scratch, secret),
             server(settings(secret), lambda: time.time() + clock[0]),
         ):
+            if mobile:
+                mobile_browser_acceptance(alice, bob, third, allowlisted)
+                print("IAC-02A isolated synthetic browser acceptance completed. Human Call Acceptance: NOT RUN.")
+                return
             setup_browser_tests(alice, bob, third)
             media_cancel(alice, bob, "hangup")
             media_cancel(alice, bob, "logout", same_document=True)
@@ -1092,7 +1250,12 @@ def main(scratch, sha, wire=None):
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None)
+        main(
+            Path(sys.argv[1]),
+            sys.argv[2],
+            Path(sys.argv[3]) if len(sys.argv) > 3 else None,
+            mobile=len(sys.argv) > 4 and sys.argv[4] == "mobile",
+        )
     except GateFailure as error:
         sys.exit(f"IAC-01 browser gate failed: {error}")
     except Exception as error:

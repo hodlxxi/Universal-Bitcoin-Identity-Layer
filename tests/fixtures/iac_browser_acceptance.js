@@ -14,8 +14,10 @@ function installIacBrowserHarness(origin, publicKey) {
   let release;
   let denyPoll = false;
   let stoppedOnPagehide = false;
+  let localProof;
+  let dropExitLogout = false;
 
-  Object.defineProperty(window, "nostr", {value: Object.freeze({
+  if (publicKey !== null) Object.defineProperty(window, "nostr", {value: Object.freeze({
     getPublicKey: async () => publicKey,
     signEvent: event => {
       if (proof) throw new Error("Unexpected concurrent proof");
@@ -64,6 +66,18 @@ function installIacBrowserHarness(origin, publicKey) {
     const path = destination.pathname;
     const request = {path, method: options?.method || "GET"};
     requests.push(request);
+    if (dropExitLogout && path === "/iac/auth/logout" && options?.keepalive) throw new TypeError("Exit not delivered");
+    if (publicKey === null && path === "/iac/auth/verify") {
+      const payload = JSON.parse(options.body);
+      const event = payload.event;
+      if (Object.keys(payload).join() !== "event" ||
+          Object.keys(event).sort().join() !== "content,created_at,id,kind,pubkey,sig,tags") {
+        violations.push("unexpected verification data");
+      }
+      localProof = event;
+    }
+    if (publicKey === null && path === "/iac/auth/enroll/challenge" &&
+        Object.keys(JSON.parse(options.body)).join() !== "pubkey") violations.push("unexpected enrollment data");
     if (path === "/iac/call/status") request.phase = JSON.parse(options.body).phase;
     if (denyPoll && path === "/iac/call/signal/poll") return new Response(null, {status: 403});
     const response = await nativeFetch(url, options);
@@ -76,12 +90,12 @@ function installIacBrowserHarness(origin, publicKey) {
     return response;
   };
 
-  // The application registers pagehide during DOMContentLoaded. Observe afterward.
+  // Observe after synchronous application teardown handlers have run.
   document.addEventListener("DOMContentLoaded", () => {
-    addEventListener("pagehide", () => {
+    addEventListener("pagehide", () => queueMicrotask(() => {
       stoppedOnPagehide = streams.every(stream => stream.getTracks().every(track => track.readyState === "ended")) &&
         pcs.every(entry => entry.pc.connectionState === "closed");
-    });
+    }));
   }, {once: true});
 
   window.iacBrowserTest = {
@@ -91,6 +105,8 @@ function installIacBrowserHarness(origin, publicKey) {
     hold: () => { holdMedia = true; },
     release: () => { holdMedia = false; release(); release = null; },
     denyPoll: () => { denyPoll = true; },
+    localProof: () => localProof,
+    dropExitLogout: () => { dropExitLogout = true; },
     state: () => ({
       acquisitions,
       pendingMedia: Boolean(release),
