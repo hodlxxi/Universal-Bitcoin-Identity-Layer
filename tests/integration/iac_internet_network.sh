@@ -6,6 +6,7 @@ export LC_ALL=C
 [[ -z $(ip -4 route show default) && -z $(ip -6 route show default) ]]
 [[ $(readlink /proc/self/ns/net) != "$(readlink /proc/1/ns/net)" ]]
 ip link show lo >/dev/null
+fail() { printf 'IAC Internet gate: %s\n' "$1" >&2; exit 1; }
 
 mode=$1
 runner=$2
@@ -96,10 +97,11 @@ awk -v ip="$fixture" -v scratch="$work/turn" '
 ' "$work/wire/secret" "$ops/coturn.conf.example" > "$work/turn/turnserver.conf"
 chown "$turn_uid:$turn_gid" "$work/turn/turnserver.conf"
 chmod 0711 "$work"
+runuser -u nobody -- test -r "$work/turn/turnserver.conf" || fail 'dedicated relay UID cannot read its scratch config'
 
 if [[ $mode == browser ]]; then
     runuser -u "$runner" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
-        PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$repo" "$python" \
+        PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH="$repo" "$python" \
         "$repo/tests/integration/iac_01_browser_acceptance.py" "$work/chrome" "$candidate" "$work/wire" &
     browser=$!
     for _ in {1..950}; do
@@ -110,21 +112,22 @@ if [[ $mode == browser ]]; then
         fi
         sleep 0.1
     done
-    [[ -e $work/wire/start-turn ]]
+    [[ -e $work/wire/start-turn ]] || fail 'browser did not complete its unavailable-relay check'
 fi
 
+printf 'Starting dedicated UDP relay inside the isolated network.\n'
 setpriv --reuid="$turn_uid" --regid="$turn_gid" --clear-groups /usr/bin/turnserver \
     -c "$work/turn/turnserver.conf" >/dev/null 2>&1 &
 relay=$!
 for _ in {1..60}; do
-    kill -0 "$relay" 2>/dev/null
-    if [[ $(ss -H -4lun 'sport = :13478' | awk '{print $4}') == "$fixture:13478" ]]; then
+    kill -0 "$relay" 2>/dev/null || fail 'dedicated relay exited before opening its UDP listener'
+    if [[ $(ss -H -4lun 'sport = :13478' | awk '{print $4}' | sort -u) == "$fixture:13478" ]]; then
         break
     fi
     sleep 0.1
 done
-[[ $(ss -H -4lun 'sport = :13478' | awk '{print $4}') == "$fixture:13478" ]]
-[[ -z $(ss -H -ltn 'sport = :13478') && -z $(ss -H -6lun 'sport = :13478') ]]
+[[ $(ss -H -4lun 'sport = :13478' | awk '{print $4}' | sort -u) == "$fixture:13478" ]] || fail 'unexpected IPv4 UDP relay listener'
+[[ -z $(ss -H -ltn 'sport = :13478') && -z $(ss -H -6lun 'sport = :13478') ]] || fail 'unexpected TCP or IPv6 relay listener'
 
 in_peer runuser -u "$runner" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1 \
     "$python" "$repo/tests/integration/iac_internet_wire.py" "$work/wire/secret" "$fixture" "$edge" "$peer" "$third"

@@ -40,7 +40,7 @@ jobs:
       - name: Provision disposable test tools
         shell: bash
         run: |
-          iac_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
+          iac_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
           test -s /etc/apt/sources.list.d/ubuntu.sources
           test ! -e /run/systemd/system/coturn.service
           sudo systemctl mask --runtime coturn.service nginx.service
@@ -63,7 +63,7 @@ jobs:
       - name: Run Internet profile browser and transport gates in disposable namespaces
         shell: bash
         run: |
-          iac_scratch=$(mktemp -d "$RUNNER_TEMP/iac-internet.XXXXXXXX")
+          iac_scratch=$(mktemp -d /tmp/iac-internet.XXXXXXXX)
           trap 'sudo rm -rf -- "$iac_scratch"' EXIT
           sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
             /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" browser \
