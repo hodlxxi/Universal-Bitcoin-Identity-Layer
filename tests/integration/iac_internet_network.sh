@@ -36,6 +36,11 @@ trap cleanup EXIT
 umask 077
 ip link set dev lo up
 ip addr add "$fixture/32" dev lo
+# Model independent browser sources while keeping all three profiles and the proxy on lo.
+for client in 11.77.0.2 11.77.0.3 11.77.0.4; do
+    ip addr add "$client/32" dev lo
+    [[ "$(ip -4 route get "$client")" == *"src $client"* ]]
+done
 unshare --net /bin/sleep 900 &
 other_namespace=$!
 for _ in {1..50}; do
@@ -71,7 +76,8 @@ table ip iac_fixture {
     }
     chain output {
         type nat hook output priority dstnat; policy accept;
-        ip daddr $fixture tcp dport 443 dnat to $fixture:18443
+        ip daddr { $fixture, 11.77.0.2, 11.77.0.3, 11.77.0.4 } tcp dport 443 dnat to $fixture:18443
+        ip daddr { 11.77.0.2, 11.77.0.3, 11.77.0.4 } udp dport 13478 dnat to $fixture:13478
     }
 }
 EOF

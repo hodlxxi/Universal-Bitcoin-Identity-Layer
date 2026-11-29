@@ -31,6 +31,7 @@ ROOT = Path(__file__).resolve().parents[2]
 HOST = urlsplit(ORIGIN).hostname
 PORT = urlsplit(ORIGIN).port
 ADDRESS = "127.0.0.1"
+BROWSER_ADDRESSES = {"Alice": "11.77.0.2", "Bob": "11.77.0.3", "Third": "11.77.0.4"}
 BETA = False
 BETA_CREDENTIALS = ()
 HARNESS = ROOT / "tests/fixtures/iac_browser_acceptance.js"
@@ -342,6 +343,7 @@ class Browser:
         home = scratch / label
         home.mkdir(mode=0o700)
         profile = home / "chrome"
+        address = BROWSER_ADDRESSES[label] if BETA else ADDRESS
         for relative in (".pki/nssdb", ".local/share/pki/nssdb"):
             database = home / relative
             database.mkdir(mode=0o700, parents=True)
@@ -359,9 +361,9 @@ class Browser:
                     "--disable-background-networking",
                     "--no-proxy-server",
                     "--use-fake-device-for-media-stream",
-                    # The isolated VM exposes only lo. ICE and the app still accept relay candidates only.
+                    # Preview relay addresses are on lo. ICE and signaling still accept relay candidates only.
                     "--allow-loopback-in-peer-connection",
-                    f"--host-resolver-rules=MAP {HOST} {ADDRESS}",
+                    f"--host-resolver-rules=MAP {HOST} {address}",
                     "about:blank",
                 ],
                 env={
