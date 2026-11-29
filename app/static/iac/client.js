@@ -251,8 +251,12 @@
   }
 
   function peerConfig(relay) {
-    if (!relay || relay.urls.length !== 1 ||
-        !/^turn:127(?:\.[0-9]{1,3}){3}:[0-9]+\?transport=udp$/.test(relay.urls[0])) throw new Denied();
+    if (!Array.isArray(relay?.urls) || relay.urls.length !== 1) throw new Denied();
+    const url = relay.urls[0];
+    const allowed = location.origin === "https://call.hodlxxi.com"
+      ? url === "turn:call.hodlxxi.com:13478?transport=udp"
+      : /^turn:127(?:\.[0-9]{1,3}){3}:[0-9]+\?transport=udp$/.test(url);
+    if (!allowed) throw new Denied();
     return {
       iceTransportPolicy: "relay",
       iceServers: [{urls: relay.urls, username: relay.username, credential: relay.credential}],

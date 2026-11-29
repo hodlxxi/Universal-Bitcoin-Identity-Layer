@@ -1,5 +1,6 @@
 """Opt-in, fail-closed browser gate for the disposable IAC-01 Actions VM."""
 
+import base64
 import hashlib
 import http.client
 import inspect
@@ -29,8 +30,12 @@ from tests.unit.test_invite_call_v0 import ORIGIN, RELAY, evidence
 ROOT = Path(__file__).resolve().parents[2]
 HOST = urlsplit(ORIGIN).hostname
 PORT = urlsplit(ORIGIN).port
+ADDRESS = "127.0.0.1"
+BETA = False
+BETA_CREDENTIALS = ()
 HARNESS = ROOT / "tests/fixtures/iac_browser_acceptance.js"
 CHROME = "/usr/bin/google-chrome"
+OPS = ROOT / "ops/iac-internet-preview"
 
 
 class GateFailure(RuntimeError):
@@ -196,6 +201,93 @@ def runtime(accounts, tls, settings, clock):
             worker.join(timeout=5)
 
 
+@contextmanager
+def internet_runtime(scratch, accounts, settings, clock):
+    backend = scratch / "backend"
+    backend.mkdir(mode=0o750, exist_ok=True)
+    backend.chmod(0o750)
+    path = backend / "preview.sock"
+    with preview.make_internet_preview_server(
+        enabled=True, settings=settings, accounts=accounts, socket_path=path, proxy_uid=os.geteuid(), clock=clock
+    ) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            password_file = scratch / "htpasswd"
+            rows = []
+            for user, password in BETA_CREDENTIALS:
+                result = subprocess.run(
+                    ["openssl", "passwd", "-apr1", "-stdin"],
+                    input=password + "\n",
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                    timeout=5,
+                )
+                rows.append(user + ":" + result.stdout.strip())
+            password_file.write_text("\n".join(rows) + "\n", encoding="ascii")
+            proxy = (OPS / "nginx.conf.example").read_text(encoding="utf-8")
+            proxy = (
+                proxy.replace("listen 80;", f"listen {ADDRESS}:18080;")
+                .replace("listen 443 ssl;", f"listen {ADDRESS}:18443 ssl;")
+                .replace("/etc/letsencrypt/live/call.hodlxxi.com/fullchain.pem", str(scratch / "leaf.pem"))
+                .replace("/etc/letsencrypt/live/call.hodlxxi.com/privkey.pem", str(scratch / "leaf.key"))
+                .replace("/etc/iac-call-beta/beta.htpasswd", str(password_file))
+                .replace("/run/iac-call-beta/preview.sock", str(path))
+            )
+            temp_paths = "\n".join(
+                f"{name}_temp_path {scratch / name};" for name in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi")
+            )
+            config = scratch / "nginx.conf"
+            config.write_text(
+                f"pid {scratch / 'nginx.pid'}; error_log /dev/null crit; events {{}}\n"
+                f"http {{ {temp_paths}\n{proxy}\n}}\n",
+                encoding="utf-8",
+            )
+            run_tool("nginx", "-t", "-p", str(scratch), "-c", config)
+            with process(
+                ["nginx", "-p", scratch, "-c", config, "-g", "daemon off;"], stderr=subprocess.DEVNULL
+            ) as proxy_process:
+
+                def listening():
+                    require(proxy_process.poll() is None, "Isolated nginx exited before HTTPS became ready")
+                    try:
+                        with socket.create_connection((ADDRESS, PORT), timeout=0.2):
+                            return True
+                    except OSError:
+                        return False
+
+                wait_for("Isolated nginx did not listen", listening)
+                yield
+        finally:
+            server.shutdown()
+            worker.join(timeout=5)
+            path.unlink(missing_ok=True)
+
+
+def inspect_beta_proxy(ca):
+    token = base64.b64encode(":".join(BETA_CREDENTIALS[0]).encode()).decode()
+    auth = f"Authorization: Basic {token}\r\n"
+    for path, host, headers, expected in (
+        ("/", HOST, "", 401),
+        ("/iac/bootstrap", HOST, "", 401),
+        ("/iac/assets/client.js", HOST, "", 401),
+        ("/", "wrong.test", auth, 421),
+        ("/", HOST, auth + "Forwarded: proto=https\r\n", 403),
+        ("/", HOST, auth + "X-Forwarded-Proto: https\r\n", 403),
+        ("/", HOST, auth + "X-Forwarded-Unrecognized: value\r\n", 403),
+        ("/", HOST, auth + "Origin: https://wrong.test\r\n", 403),
+    ):
+        with socket.create_connection((ADDRESS, PORT), timeout=4) as channel:
+            with client_tls(ca).wrap_socket(channel, server_hostname=HOST) as tls:
+                tls.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n".encode())
+                result = http.client.HTTPResponse(tls)
+                result.begin()
+                require(result.status == expected, "The beta vhost did not enforce its request boundary")
+                require(not result.getheader("Set-Cookie"), "Denied beta traffic created state")
+    print("Exact nginx template denied unauthenticated pages/assets/API, wrong Host/Origin and forwarding headers.")
+
+
 def client_tls(ca=None):
     context = ssl.create_default_context(cafile=str(ca) if ca else None)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -208,16 +300,23 @@ def inspect_tls(ca):
         (client_tls(ca), "iac-wrong-host.test"),
     ):
         try:
-            with socket.create_connection(("127.0.0.1", PORT), timeout=4) as connection:
+            with socket.create_connection((ADDRESS, PORT), timeout=4) as connection:
                 with context.wrap_socket(connection, server_hostname=hostname):
                     raise GateFailure("TLS accepted an untrusted certificate or wrong hostname")
         except ssl.SSLCertVerificationError:
             pass
-    with socket.create_connection(("127.0.0.1", PORT), timeout=4) as connection:
+    with socket.create_connection((ADDRESS, PORT), timeout=4) as connection:
         context = client_tls(ca)
         with context.wrap_socket(connection, server_hostname=HOST) as channel:
+            auth = ""
+            if BETA:
+                token = base64.b64encode(":".join(BETA_CREDENTIALS[0]).encode()).decode()
+                auth = f"Authorization: Basic {token}\r\n"
             channel.sendall(
-                f"GET /iac/assets/client.js HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nConnection: close\r\n\r\n".encode()
+                (
+                    f"GET /iac/assets/client.js HTTP/1.1\r\nHost: {urlsplit(ORIGIN).netloc}\r\n"
+                    f"{auth}Connection: close\r\n\r\n"
+                ).encode()
             )
             response = http.client.HTTPResponse(channel)
             response.begin()
@@ -262,7 +361,7 @@ class Browser:
                     "--use-fake-device-for-media-stream",
                     # The isolated VM exposes only lo. ICE and the app still accept relay candidates only.
                     "--allow-loopback-in-peer-connection",
-                    f"--host-resolver-rules=MAP {HOST} 127.0.0.1",
+                    f"--host-resolver-rules=MAP {HOST} {ADDRESS}",
                     "about:blank",
                 ],
                 env={
@@ -333,6 +432,10 @@ class Browser:
             "Page.addScriptToEvaluateOnNewDocument",
             source=f"{source}\ninstallIacBrowserHarness(" f"{json.dumps(ORIGIN)}, {json.dumps(self.subject)});",
         )
+        if BETA:
+            self.beta_credentials = BETA_CREDENTIALS[0 if label == "Alice" else 1]
+            self.auth_attempt = None
+            self.cdp("Fetch.enable", handleAuthRequests=True, patterns=[{"urlPattern": ORIGIN + "/*"}])
 
     def sandbox_status(self, expression, labels):
         rows = self.js(expression)
@@ -352,13 +455,41 @@ class Browser:
             connection.close()
 
     def cdp(self, method, **params):
-        self.request_id += 1
-        self.socket.send(json.dumps({"id": self.request_id, "method": method, "params": params}))
+        expected = self.cdp_send(method, params)
         while True:
             result = json.loads(self.socket.recv(timeout=12))
-            if result.get("id") == self.request_id:
+            if result.get("id") == expected:
                 require("error" not in result, "Chrome command failed: " + method)
                 return result["result"]
+            if BETA:
+                self.handle_beta_auth(result)
+
+    def cdp_send(self, method, params):
+        self.request_id += 1
+        self.socket.send(json.dumps({"id": self.request_id, "method": method, "params": params}))
+        return self.request_id
+
+    def handle_beta_auth(self, event):
+        method = event.get("method")
+        if method not in ("Fetch.requestPaused", "Fetch.authRequired"):
+            return
+        data = event["params"]
+        request_id = data["requestId"]
+        if method == "Fetch.requestPaused":
+            self.cdp_send("Fetch.continueRequest", {"requestId": request_id})
+            return
+        challenge = data["authChallenge"]
+        response = {"response": "CancelAuth"}
+        if (
+            challenge["origin"] == ORIGIN
+            and challenge.get("source", "Server") == "Server"
+            and urlsplit(data["request"]["url"]).netloc == HOST
+            and request_id != self.auth_attempt
+        ):
+            self.auth_attempt = request_id
+            username, password = self.beta_credentials
+            response = {"response": "ProvideCredentials", "username": username, "password": password}
+        self.cdp_send("Fetch.continueWithAuth", {"requestId": request_id, "authChallengeResponse": response})
 
     def js(self, expression):
         result = self.cdp("Runtime.evaluate", expression=expression, awaitPromise=True, returnByValue=True)
@@ -370,8 +501,8 @@ class Browser:
         require(not result.get("errorText"), "Chrome navigation failed with the required TLS policy")
         self.cdp("Runtime.enable")
 
-    def visit(self, target=ORIGIN + "/"):
-        self.navigate(target)
+    def visit(self, target=None):
+        self.navigate(target or ORIGIN + "/")
         wait_for(
             "Isolated preview HTML did not render",
             lambda: self.js("document.readyState === 'complete' && Boolean(document.querySelector('#status'))"),
@@ -605,7 +736,8 @@ def observe_media(alice, bob):
     both = (alice, bob)
 
     def read_stats():
-        reports = [browser.js("iacBrowserTest.stats()") for browser in both]
+        address = json.dumps(ADDRESS if BETA else None)
+        reports = [browser.js(f"iacBrowserTest.stats({address})") for browser in both]
         return reports if all(reports) and all(min(report["rtp"].values()) > 0 for report in reports) else None
 
     try:
@@ -624,6 +756,7 @@ def observe_media(alice, bob):
         peer = peers[0]
         require(
             report["local"] == report["remote"] == "relay"
+            and (not BETA or report["exactRelayEndpoint"] is True)
             and peer["relayOnly"]
             and peer["candidates"]
             and set(peer["candidates"]) == {"relay"},
@@ -783,12 +916,36 @@ def unavailable_turn(alice, bob):
     print("Missing TURN configuration denied credentials before media or peer creation.", flush=True)
 
 
+def unreachable_internet_turn(alice, bob):
+    alice.visit()
+    alice.sign()
+    room_from_ui(alice, bob)
+    for browser in (alice, bob):
+        browser.click("audio")
+    for browser in (alice, bob):
+
+        def gathered():
+            peers = browser.state()["peers"]
+            return peers[0] if peers and peers[0]["gathering"] == "complete" else None
+
+        peer = wait_for("Offline TURN negotiation did not finish gathering", gathered, timeout=50)
+        require(
+            peer["relayOnly"] and not peer["candidates"] and peer["state"] != "connected",
+            "Offline TURN produced a fallback ICE path",
+        )
+    print("Unreachable Internet TURN yielded no ICE candidates or fallback connection.")
+
+
 def validate_checkout(scratch, sha):
     require(os.geteuid() != 0, "Browser gate must run under an unprivileged user")
-    require({name for _, name in socket.if_nameindex()} == {"lo"}, "Network namespace is not loopback-only")
+    interfaces = {"lo", "iac-edge"} if BETA else {"lo"}
+    require({name for _, name in socket.if_nameindex()} == interfaces, "Unexpected test network interfaces")
     for family in ("-4", "-6"):
         routes = json.loads(run_tool("ip", "-j", family, "route", "show", "table", "all"))
-        require(all(route.get("dev") == "lo" for route in routes), "Network namespace has a non-loopback route")
+        require(
+            all(route.get("dev") in interfaces and route.get("dst") != "default" for route in routes),
+            "Test namespace has an external route",
+        )
     require(re.fullmatch(r"[0-9a-f]{40}", sha), "Invalid requested commit")
     require(
         run_tool("git", "-C", ROOT, "rev-parse", "HEAD").decode().strip() == sha, "Runtime SHA differs from PR head"
@@ -798,6 +955,7 @@ def validate_checkout(scratch, sha):
     require(source == ROOT / "app/iac_preview.py", "Preview factory loaded from outside the pinned worktree")
     for filename in (
         "app/iac_preview.py",
+        "app/iac_internet_preview.py",
         "app/services/invite_call_v0.py",
         "app/templates/iac_preview.html",
         "app/static/iac/client.js",
@@ -811,12 +969,15 @@ def validate_checkout(scratch, sha):
         scratch.is_dir() and not any(scratch.iterdir()) and scratch.stat().st_mode & 0o077 == 0,
         "Scratch home is not empty and private",
     )
-    print(
-        f"Application runtime SHA {sha}; verified source bytes; loopback-only namespace; unprivileged UID.", flush=True
-    )
+    print(f"Application runtime SHA {sha}; verified source bytes; isolated namespace; unprivileged UID.", flush=True)
 
 
-def main(scratch, sha):
+def main(scratch, sha, wire=None):
+    global ORIGIN, HOST, PORT, ADDRESS, BETA, BETA_CREDENTIALS
+    if wire is not None:
+        BETA = True
+        ORIGIN, HOST, PORT, ADDRESS = preview.INTERNET_ORIGIN, "call.hodlxxi.com", 443, "11.77.0.1"
+        BETA_CREDENTIALS = tuple((name, secrets.token_hex(16)) for name in ("alice", "bob"))
     os.umask(0o077)
     validate_checkout(scratch, sha)
     ca, tls = certificates(scratch)
@@ -826,18 +987,42 @@ def main(scratch, sha):
     def accounts():
         return SyntheticAccounts(subjects, {subjects[0]: evidence(subjects[0], time.time() - 1)})
 
+    def settings(secret):
+        if BETA:
+            return preview.PreviewSettings(
+                ORIGIN,
+                preview.INTERNET_TURN_URL,
+                secret,
+                internet=True,
+                relay_ipv4=ADDRESS,
+            )
+        return preview.PreviewSettings(ORIGIN, RELAY, secret)
+
+    def server(settings, clock):
+        if BETA:
+            return internet_runtime(scratch, accounts(), settings, clock)
+        return runtime(accounts(), tls, settings, clock)
+
     with ExitStack() as stack:
         alice, bob, third = (
             Browser(stack, scratch, ca, label, key) for label, key in zip(("Alice", "Bob", "Third"), keys)
         )
-        with runtime(accounts(), tls, preview.PreviewSettings(ORIGIN), time.time):
+        secret = (wire / "secret").read_text(encoding="ascii").strip() if wire else secrets.token_hex(32)
+        inactive = settings(secret) if BETA else preview.PreviewSettings(ORIGIN)
+        with server(inactive, time.time):
             inspect_tls(ca)
-            unavailable_turn(alice, bob)
+            if BETA:
+                inspect_beta_proxy(ca)
+                unreachable_internet_turn(alice, bob)
+            else:
+                unavailable_turn(alice, bob)
+        if wire:
+            (wire / "start-turn").touch()
+            wait_for("Isolated Internet relay never passed ingress checks", lambda: (wire / "turn-ready").exists())
         clock = [0]
-        secret = secrets.token_hex(32)
         with (
-            turn_server(scratch, secret),
-            runtime(accounts(), tls, preview.PreviewSettings(ORIGIN, RELAY, secret), lambda: time.time() + clock[0]),
+            ExitStack() if BETA else turn_server(scratch, secret),
+            server(settings(secret), lambda: time.time() + clock[0]),
         ):
             setup_browser_tests(alice, bob, third)
             media_cancel(alice, bob, "hangup")
@@ -867,7 +1052,7 @@ def main(scratch, sha):
 
 if __name__ == "__main__":
     try:
-        main(Path(sys.argv[1]), sys.argv[2])
+        main(Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3]) if len(sys.argv) > 3 else None)
     except GateFailure as error:
         sys.exit(f"IAC-01 browser gate failed: {error}")
     except Exception as error:

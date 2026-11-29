@@ -170,14 +170,26 @@ class SyntheticAccounts:
 
 
 class InviteCallStore:
-    def __init__(self, origin, accounts, turn_url, turn_secret, *, clock=time.time, elapsed=time.monotonic):
+    def __init__(
+        self,
+        origin,
+        accounts,
+        turn_url,
+        turn_secret,
+        *,
+        relay_ipv4=None,
+        relay_ports=(1024, 65535),
+        clock=time.time,
+        elapsed=time.monotonic,
+    ):
         if type(accounts) is not SyntheticAccounts:
             raise ValueError("synthetic accounts required")
         self.origin = origin
         self.verify_url = origin + "/iac/auth/verify"
         self.accounts = accounts
         self.turn_url = turn_url
-        self.relay_address = turn_url.split(":")[1] if turn_url else None
+        self.relay_address = relay_ipv4 if relay_ipv4 is not None else (turn_url.split(":")[1] if turn_url else None)
+        self.relay_ports = relay_ports
         self.turn_secret = turn_secret
         self.clock = clock
         self.elapsed = elapsed
@@ -496,7 +508,7 @@ class InviteCallStore:
         ident, kind, payload = data["message"], data["kind"], data["payload"]
         if _digest(ident) is None:
             raise Unavailable()
-        _validate_signal(kind, payload, self.relay_address)
+        _validate_signal(kind, payload, self.relay_address, self.relay_ports)
         encoded = json.dumps(payload, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
         other = self.sessions[invite.receiver if side == 0 else invite.issuer]
         if session.subject.encode() in encoded.lower() or other.subject.encode() in encoded.lower():
@@ -564,7 +576,7 @@ class InviteCallStore:
         return {"authenticated": False}
 
 
-def _validate_signal(kind, payload, relay_address):
+def _validate_signal(kind, payload, relay_address, relay_ports=(1024, 65535)):
     if type(payload) is not dict:
         raise Unavailable()
     if kind in ("offer", "answer"):
@@ -608,7 +620,7 @@ def _validate_signal(kind, payload, relay_address):
         or not re.fullmatch(r"\d{1,10}", parts[3])
         or parts[4] != relay_address
         or not re.fullmatch(r"\d{1,5}", parts[5])
-        or not 1024 <= int(parts[5]) <= 65535
+        or not relay_ports[0] <= int(parts[5]) <= relay_ports[1]
         or parts[6:8] != ["typ", "relay"]
     ):
         raise Unavailable()

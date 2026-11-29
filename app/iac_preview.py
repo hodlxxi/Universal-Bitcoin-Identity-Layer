@@ -1,10 +1,13 @@
-"""Explicit, loopback-only IAC preview composition. Never imported by wsgi:app."""
+"""Explicit IAC preview composition. Never imported by wsgi:app."""
 
 import ipaddress
 import json
 import os
 import re
+import socket
 import ssl
+import stat
+import struct
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,6 +20,9 @@ from app.services.invite_call_v0 import InviteCallStore, Unavailable
 
 PREAUTH = "__Host-iac_preauth"
 SESSION = "__Host-iac_session"
+INTERNET_ORIGIN = "https://call.hodlxxi.com"
+INTERNET_TURN_URL = "turn:call.hodlxxi.com:13478?transport=udp"
+INTERNET_RELAY_PORTS = (20000, 20015)
 MAX_REQUEST = 144 * 1024
 ASSETS = Path(__file__).with_name("static") / "iac"
 CSP = (
@@ -31,8 +37,25 @@ class PreviewSettings:
     origin: str
     turn_url: str | None = None
     turn_secret: str | None = None
+    internet: bool = False
+    relay_ipv4: str | None = None
 
     def validate(self):
+        if type(self.internet) is not bool:
+            raise ValueError("explicit preview mode required")
+        if self.internet:
+            if self.origin != INTERNET_ORIGIN or self.turn_url != INTERNET_TURN_URL:
+                raise ValueError("exact internet preview origin and UDP TURN endpoint required")
+            if not isinstance(self.turn_secret, str) or not re.fullmatch(r"[0-9a-f]{64}", self.turn_secret):
+                raise ValueError("dedicated internet TURN secret required")
+            if not isinstance(self.relay_ipv4, str):
+                raise ValueError("explicit relay IPv4 required")
+            address = ipaddress.IPv4Address(self.relay_ipv4)
+            if not address.is_global or address.is_multicast or address.is_reserved or str(address) != self.relay_ipv4:
+                raise ValueError("canonical global relay IPv4 required")
+            return
+        if self.relay_ipv4 is not None:
+            raise ValueError("explicit relay IPv4 is restricted to the internet profile")
         parsed = urlsplit(self.origin)
         if (
             parsed.scheme != "https"
@@ -95,6 +118,8 @@ def create_preview_app(*, enabled=False, settings=None, accounts=None, clock=Non
         raise ValueError("explicit preview settings required")
     settings.validate()
     overrides = {name: value for name, value in (("clock", clock), ("elapsed", elapsed)) if value is not None}
+    if settings.internet:
+        overrides.update(relay_ipv4=settings.relay_ipv4, relay_ports=INTERNET_RELAY_PORTS)
     store = InviteCallStore(settings.origin, accounts, settings.turn_url, settings.turn_secret, **overrides)
     app = Flask(__name__, static_folder=None)
     app.config.update(MAX_CONTENT_LENGTH=MAX_REQUEST, PROPAGATE_EXCEPTIONS=False)
@@ -103,6 +128,18 @@ def create_preview_app(*, enabled=False, settings=None, accounts=None, clock=Non
 
     @app.before_request
     def enforce_boundary():
+        if settings.internet:
+            env = request.environ
+            if (
+                env.get("iac.verified_unix_proxy") is not True
+                or env.get("wsgi.multithread")
+                or env.get("HTTP_HOST") != authority
+                or ("HTTP_ORIGIN" in env and env["HTTP_ORIGIN"] != settings.origin)
+                or any(
+                    key.startswith("HTTP_X_FORWARDED_") or key in ("HTTP_FORWARDED", "HTTP_X_REAL_IP") for key in env
+                )
+            ):
+                raise Unavailable()
         if (
             request.environ.get("wsgi.multiprocess")
             or request.scheme != "https"
@@ -219,10 +256,63 @@ class QuietPreviewRequests(WSGIRequestHandler):
         """Suppress raw request lines and exception bodies in preview access logs."""
 
 
+class InternetPreviewRequests(QuietPreviewRequests):
+    def make_environ(self):
+        env = super().make_environ()
+        if self.connection.family == socket.AF_UNIX:
+            creds = self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            _, uid, _ = struct.unpack("3i", creds)
+            if uid == self.server.iac_proxy_uid:
+                # The authenticated local TLS proxy strips every scheme assertion.
+                env["iac.verified_unix_proxy"] = True
+                env["wsgi.url_scheme"] = "https"
+        return env
+
+
+def make_internet_preview_server(*, enabled=False, settings, accounts, socket_path, proxy_uid, clock=None):
+    """Build one Unix-only server that admits only the configured local proxy UID."""
+    if type(settings) is not PreviewSettings or settings.internet is not True:
+        raise ValueError("internet preview settings required")
+    if type(proxy_uid) is not int or proxy_uid <= 0 or not hasattr(socket, "SO_PEERCRED"):
+        raise ValueError("non-root Linux proxy UID required")
+    path = Path(socket_path)
+    if (
+        not path.is_absolute()
+        or path.name != "preview.sock"
+        or path.is_symlink()
+        or path.exists()
+        or path.parent.resolve() != path.parent
+    ):
+        raise ValueError("new socket in a dedicated directory required")
+    parent = path.parent.stat()
+    if parent.st_uid != os.geteuid() or stat.S_IMODE(parent.st_mode) != 0o750:
+        raise ValueError("preview-owned 0750 socket directory required")
+    app = create_preview_app(enabled=enabled, settings=settings, accounts=accounts, clock=clock)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        try:
+            path.chmod(0o660)
+            listener.listen(16)
+            server = make_server(
+                f"unix://{path}",
+                0,
+                app,
+                threaded=False,
+                processes=1,
+                request_handler=InternetPreviewRequests,
+                fd=listener.fileno(),
+            )
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
+    server.iac_proxy_uid = proxy_uid
+    return server
+
+
 def serve_preview(*, enabled=False, settings=None, accounts=None, certificate, private_key):
     """Run one local TLS process without a reloader, reverse proxy or worker pool."""
     app = create_preview_app(enabled=enabled, settings=settings, accounts=accounts)
-    if settings.turn_url is None:
+    if settings.internet or settings.turn_url is None:
         raise ValueError("isolated relay required to run the preview")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_2

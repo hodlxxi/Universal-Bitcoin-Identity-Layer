@@ -1,0 +1,25 @@
+[Unit]
+Description=Dedicated IAC Internet Preview UDP relay
+ConditionPathExists=/run/iac-beta-approval/turn-policy-verified
+[Service]
+User=iac-turn-beta
+Group=iac-turn-beta
+RootDirectory=/opt/iac-call-beta/releases/VERIFIED_RELEASE_SHA/turn-rootfs
+LoadCredential=turnserver.conf:/etc/iac-call-beta/turnserver.conf
+ExecStart=/usr/bin/turnserver -c ${CREDENTIALS_DIRECTORY}/turnserver.conf
+RestrictAddressFamilies=AF_INET AF_UNIX
+SocketBindDeny=any
+SocketBindAllow=ipv4:udp:13478
+SocketBindAllow=ipv4:udp:20000-20015
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+CPUQuota=50%
+MemoryMax=192M
+TasksMax=64
+RuntimeMaxSec=30min
+StandardOutput=null
+StandardError=null

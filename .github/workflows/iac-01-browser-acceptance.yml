@@ -43,11 +43,12 @@ jobs:
           iac_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           test -s /etc/apt/sources.list.d/ubuntu.sources
           test ! -e /run/systemd/system/coturn.service
-          sudo systemctl mask --runtime coturn.service
+          sudo systemctl mask --runtime coturn.service nginx.service
           sudo apt-get "${iac_apt[@]}" update -o APT::Update::Error-Mode=any
-          sudo apt-get "${iac_apt[@]}" install -y --no-install-recommends coturn libnss3-tools
+          sudo apt-get "${iac_apt[@]}" install -y --no-install-recommends coturn libnss3-tools nginx nftables
           test "$(systemctl show coturn.service -p ActiveState --value)" = inactive
-          dpkg-query -W coturn libnss3-tools
+          test "$(systemctl show nginx.service -p ActiveState --value)" = inactive
+          dpkg-query -W coturn libnss3-tools nginx nftables
           python3 -m venv "$RUNNER_TEMP/iac-venv"
           "$RUNNER_TEMP/iac-venv/bin/python" -m pip install -r requirements.txt pytest
       - name: Run independent browser acceptance inside loopback namespace
@@ -59,3 +60,11 @@ jobs:
             ip link set dev lo up
             exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$2" "$3" "$2/tests/integration/iac_01_browser_acceptance.py" "$4" "$5"
           ' iac-test "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"
+      - name: Run Internet profile browser and transport gates in disposable namespaces
+        shell: bash
+        run: |
+          iac_scratch=$(mktemp -d "$RUNNER_TEMP/iac-internet.XXXXXXXX")
+          trap 'sudo rm -rf -- "$iac_scratch"' EXIT
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
+            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" browser \
+            "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"

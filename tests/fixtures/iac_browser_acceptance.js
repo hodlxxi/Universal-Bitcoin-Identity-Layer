@@ -90,7 +90,7 @@ function installIacBrowserHarness(origin, publicKey) {
       acquisitions,
       pendingMedia: Boolean(release),
       peers: pcs.map(({pc, received, candidates, relayOnly}) => ({
-        state: pc.connectionState, candidates, relayOnly,
+        state: pc.connectionState, gathering: pc.iceGatheringState, candidates, relayOnly,
         remote: received.map(track => ({kind: track.kind, state: track.readyState})),
       })),
       tracks: streams.flatMap(stream => stream.getTracks().map(track => ({
@@ -102,19 +102,25 @@ function installIacBrowserHarness(origin, publicKey) {
       stoppedOnPagehide,
       stored: sessionStorage.length + localStorage.length,
     }),
-    stats: async () => {
+    stats: async (relayAddress = null) => {
       const pc = pcs.at(-1)?.pc;
       if (pc?.connectionState !== "connected") return null;
       const report = await pc.getStats();
       const transport = [...report.values()].find(entry => entry.type === "transport" && entry.selectedCandidatePairId);
       const pair = report.get(transport?.selectedCandidatePairId);
       if (!pair) return null;
+      const local = report.get(pair.localCandidateId);
+      const remote = report.get(pair.remoteCandidateId);
       const count = (direction, media) => [...report.values()].filter(
         item => item.type === direction + "-rtp" && item.kind === media
       ).reduce((sum, item) => sum + (item[direction === "inbound" ? "packetsReceived" : "packetsSent"] || 0), 0);
       return {
-        local: report.get(pair.localCandidateId)?.candidateType,
-        remote: report.get(pair.remoteCandidateId)?.candidateType,
+        local: local?.candidateType,
+        remote: remote?.candidateType,
+        exactRelayEndpoint: relayAddress === null ? null : [local, remote].every(candidate =>
+          candidate?.address === relayAddress && candidate.protocol === "udp" &&
+          candidate.port >= 20000 && candidate.port <= 20015
+        ),
         rtp: {
           audioIn: count("inbound", "audio"), audioOut: count("outbound", "audio"),
           videoIn: count("inbound", "video"), videoOut: count("outbound", "video"),

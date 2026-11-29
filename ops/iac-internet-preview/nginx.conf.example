@@ -1,0 +1,69 @@
+# Inactive template. Install only after separate deployment approval.
+limit_req_zone $binary_remote_addr zone=iac_beta_source:1m rate=8r/s;
+limit_req_zone $server_name zone=iac_beta_total:1m rate=30r/s;
+limit_conn_zone $binary_remote_addr zone=iac_beta_connections:1m;
+limit_conn_zone $server_name zone=iac_beta_total_connections:1m;
+map "$http_forwarded$http_x_forwarded_for$http_x_forwarded_host$http_x_forwarded_proto$http_x_forwarded_protocol$http_x_forwarded_port$http_x_forwarded_ssl$http_x_real_ip" $iac_beta_spoofed_forwarding {
+    "" 0;
+    default 1;
+}
+
+server {
+    listen 80;
+    server_name call.hodlxxi.com;
+    access_log off;
+    error_log /dev/null crit;
+    if ($http_host != call.hodlxxi.com) { return 421; }
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/certbot;
+        try_files $uri =404;
+    }
+    location / { return 308 https://call.hodlxxi.com/; }
+}
+
+server {
+    listen 443 ssl;
+    server_name call.hodlxxi.com;
+    ssl_certificate /etc/letsencrypt/live/call.hodlxxi.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/call.hodlxxi.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    if ($http_host != call.hodlxxi.com) { return 421; }
+    if ($ssl_server_name != call.hodlxxi.com) { return 421; }
+    if ($iac_beta_spoofed_forwarding) { return 403; }
+
+    auth_basic "Call private preview";
+    auth_basic_user_file /etc/iac-call-beta/beta.htpasswd;
+    limit_req zone=iac_beta_source burst=16 nodelay;
+    limit_req zone=iac_beta_total burst=24 nodelay;
+    limit_req_status 429;
+    limit_conn iac_beta_connections 8;
+    limit_conn iac_beta_total_connections 24;
+    limit_conn_status 429;
+    client_max_body_size 144k;
+    client_body_timeout 8s;
+    client_header_timeout 8s;
+    keepalive_timeout 10s;
+    access_log off;
+    error_log /dev/null crit;
+
+    location / {
+        proxy_pass http://unix:/run/iac-call-beta/preview.sock;
+        proxy_set_header Host call.hodlxxi.com;
+        proxy_set_header Authorization "";
+        proxy_set_header Forwarded "";
+        proxy_set_header X-Forwarded-For "";
+        proxy_set_header X-Forwarded-Host "";
+        proxy_set_header X-Forwarded-Proto "";
+        proxy_set_header X-Forwarded-Protocol "";
+        proxy_set_header X-Forwarded-Port "";
+        proxy_set_header X-Forwarded-SSL "";
+        proxy_set_header X-Real-IP "";
+        proxy_set_header Upgrade "";
+        proxy_set_header Connection close;
+        proxy_cache off;
+        proxy_connect_timeout 3s;
+        proxy_read_timeout 8s;
+        proxy_send_timeout 8s;
+    }
+}
