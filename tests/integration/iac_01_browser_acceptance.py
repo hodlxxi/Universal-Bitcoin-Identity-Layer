@@ -612,12 +612,17 @@ class Browser:
     def api(self, path, data=None, csrf=None):
         require(re.fullmatch(r"[a-z/]+", path), "Unexpected test API path")
         return self.js("""(async (path, data, csrf) => {
-              if (csrf === null) csrf = (await (await fetch("/iac/bootstrap")).json()).csrf;
+              if (csrf === null) {
+                const bootstrap = await fetch("/iac/bootstrap");
+                if (!bootstrap.ok) return [bootstrap.status, null];
+                csrf = (await bootstrap.json()).csrf;
+              }
               const response = await fetch("/iac/"+path, {
                 method: "POST", headers: {"Content-Type":"application/json","X-IAC-CSRF":csrf},
                 body: JSON.stringify(data)
               });
-              return [response.status, await response.json()];
+              const json = response.headers.get("Content-Type")?.split(";")[0] === "application/json";
+              return [response.status, json ? await response.json() : null];
             })(""" + ",".join(map(json.dumps, (path, data or {}, csrf))) + ")")
 
     def csrf(self):
@@ -646,7 +651,7 @@ class Browser:
 
 
 def denied(result):
-    require(result == [403, {"error": "unavailable"}], "Expected a uniform authorization denial")
+    require(result == [403, {"error": "unavailable"}], f"Expected a uniform denial, observed HTTP {result[0]}")
 
 
 def signout(browser):
@@ -866,13 +871,14 @@ def third_participant(third, alice, bob, link, room):
     third.visit()
     third.privacy(alice.subject, bob.subject, token)
     third.sign()
+    third_csrf = third.csrf()
     for path, payload in (
         ("invite/claim", {}),
         ("call/turn", {"room": room}),
         ("call/signal/poll", {"room": room, "ack": 0}),
         ("call/status", {"room": room, "phase": "ready"}),
     ):
-        denied(third.api(path, payload))
+        denied(third.api(path, payload, third_csrf))
     third.clean()
     print("Independent third browser denied replay, claim, TURN, signaling and room heartbeat.", flush=True)
 
@@ -891,7 +897,11 @@ def peer_denials(alice, bob):
     _, room = room_from_ui(alice, bob)
     alice.click("audio")
     bob.click("audio")
-    wait_for("Reload case did not start real negotiation", lambda: alice.api("attempt/status")[1].get("negotiating"))
+    alice_csrf = alice.csrf()
+    wait_for(
+        "Reload case did not start real negotiation",
+        lambda: (alice.api("attempt/status", csrf=alice_csrf)[1] or {}).get("negotiating"),
+    )
     alice.cdp("Page.reload")
     wait_for(
         "Reload did not fail closed during negotiation",
