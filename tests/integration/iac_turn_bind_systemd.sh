@@ -75,7 +75,7 @@ failure_without_exec() {
     [[ $(systemctl show "$unit" -p MainPID --value) == 0 ]]
     [[ $(systemctl show "$unit" -p ExecMainStartTimestampMonotonic --value) == 0 ]]
     journalctl --unit "$unit" -o cat --no-pager > "$scratch/failure.log"
-    rg -- "$expected" "$scratch/failure.log"
+    grep -E -- "$expected" "$scratch/failure.log"
     systemctl reset-failed "$unit"
 }
 
@@ -88,8 +88,11 @@ install_unit "$scratch/unprivileged"
 failure_without_exec '^(query IAC cgroup BPF attachments|load fixed IAC socket policy|attach fixed IAC socket policy): Operation not permitted$'
 printf 'Missing policy and a rejected kernel BPF operation prevented ExecStart.\n'
 
+mkdir "$scratch/verify"
+# systemd-analyze v255 checks executable paths on the host, outside RootDirectory.
+sed 's|^ExecStart=/usr/bin/bind-probe |ExecStart=|' "$scratch/template" > "$scratch/verify/$unit"
+systemd-analyze verify "$scratch/verify/$unit"
 install_unit "$scratch/template"
-systemd-analyze verify "$root_unit"
 
 check_live() {
     local pid listener
@@ -118,7 +121,7 @@ check_live() {
     [[ -z $(nsenter -t "$pid" --net ip route show default) ]]
     journalctl --sync
     journalctl --unit "$unit" "_PID=$pid" -o cat --no-pager > "$scratch/service.log"
-    rg -F "TURN probe: 17 UDP ports allowed, 8 forbidden UDP bind calls returned EPERM, TCP and IPv6 denied." \
+    grep -F "TURN probe: 17 UDP ports allowed, 8 forbidden UDP bind calls returned EPERM, TCP and IPv6 denied." \
         "$scratch/service.log"
     printf 'Dedicated coturn started in its read-only root with no capabilities, NNP and seccomp.\n'
 }

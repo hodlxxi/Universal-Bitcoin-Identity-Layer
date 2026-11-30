@@ -51,6 +51,11 @@ jobs:
           dpkg-query -W coturn libnss3-tools nginx nftables
           python3 -m venv "$RUNNER_TEMP/iac-venv"
           "$RUNNER_TEMP/iac-venv/bin/python" -m pip install -r requirements.txt pytest
+      - name: Exercise real TURN bind enforcement on Ubuntu systemd without BPF_FRAMEWORK
+        shell: bash
+        run: |
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GITHUB_ACTIONS="$GITHUB_ACTIONS" ImageOS="$ImageOS" \
+            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_turn_bind_systemd.sh" "$GITHUB_WORKSPACE"
       - name: Run independent browser acceptance inside loopback namespace
         shell: bash
         run: |
@@ -76,8 +81,3 @@ jobs:
           sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
             /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" mobile \
             "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"
-      - name: Exercise real TURN bind enforcement on Ubuntu systemd without BPF_FRAMEWORK
-        shell: bash
-        run: |
-          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GITHUB_ACTIONS="$GITHUB_ACTIONS" ImageOS="$ImageOS" \
-            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_turn_bind_systemd.sh" "$GITHUB_WORKSPACE"
