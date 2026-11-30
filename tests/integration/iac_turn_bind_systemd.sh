@@ -1,6 +1,6 @@
 #!/bin/bash
 # Run only in the dedicated GitHub-hosted acceptance VM.
-set -euo pipefail
+set -Eeuo pipefail
 export LC_ALL=C
 [[ $EUID == 0 && ${GITHUB_ACTIONS:-} == true && ${ImageOS:-} == ubuntu24 ]]
 [[ $(stat -f -c %T /sys/fs/cgroup) == cgroup2fs ]]
@@ -26,6 +26,7 @@ cleanup() {
     rm -rf -- "$scratch"
 }
 trap cleanup EXIT
+trap 'printf "TURN sandbox fixture failed at line %s.\n" "$LINENO" >&2' ERR
 install -d -m 0755 "$scratch/rootfs" "$scratch/rootfs/usr/bin" "$scratch/rootfs/etc" \
     "$scratch/rootfs/run" "$scratch/rootfs/dev" "$scratch/rootfs/proc" "$scratch/rootfs/sys"
 install -d -m 1777 "$scratch/rootfs/tmp"
@@ -74,8 +75,13 @@ failure_without_exec() {
     fi
     [[ $(systemctl show "$unit" -p MainPID --value) == 0 ]]
     [[ $(systemctl show "$unit" -p ExecMainStartTimestampMonotonic --value) == 0 ]]
+    journalctl --sync
     journalctl --unit "$unit" -o cat --no-pager > "$scratch/failure.log"
-    grep -E -- "$expected" "$scratch/failure.log"
+    if ! grep -E -- "$expected" "$scratch/failure.log"; then
+        # The daemon has never executed in these cases. Only the installer and systemd can report.
+        cat "$scratch/failure.log" >&2
+        return 1
+    fi
     systemctl reset-failed "$unit"
 }
 
@@ -126,7 +132,10 @@ check_live() {
     printf 'Dedicated coturn started in its read-only root with no capabilities, NNP and seccomp.\n'
 }
 
-systemctl start "$unit"
+if ! systemctl start "$unit"; then
+    journalctl --unit "$unit" -o cat --no-pager | grep -E 'socket policy|BPF|status=[0-9]+/|Failed' || true
+    exit 1
+fi
 check_live
 first_pid=$(systemctl show "$unit" -p MainPID --value)
 systemctl restart "$unit"
