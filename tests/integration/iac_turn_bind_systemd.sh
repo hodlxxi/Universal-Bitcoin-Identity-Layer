@@ -17,16 +17,22 @@ cgroup=/sys/fs/cgroup/system.slice/$unit
 approval=/run/iac-beta-approval
 [[ $(systemctl show "$unit" -p LoadState --value) == not-found ]]
 [[ ! -e $root_unit && ! -e $cgroup && ! -e $approval ]]
-scratch=$(mktemp -d /run/iac-bind-test.XXXXXXXX)
+! getent passwd iac-turn-beta
+! getent group iac-turn-beta
+scratch=$(mktemp -d /opt/iac-bind-test.XXXXXXXX)
 cleanup() {
     systemctl stop "$unit" || true
     rm -f -- "$root_unit" "$approval/turn-policy-verified"
     [[ ! -d $approval ]] || rmdir -- "$approval"
     systemctl daemon-reload
+    if getent passwd iac-turn-beta >/dev/null; then userdel iac-turn-beta; fi
+    if getent group iac-turn-beta >/dev/null; then groupdel iac-turn-beta; fi
     rm -rf -- "$scratch"
 }
 trap cleanup EXIT
 trap 'printf "TURN sandbox fixture failed at line %s.\n" "$LINENO" >&2' ERR
+groupadd --system iac-turn-beta
+useradd --system --gid iac-turn-beta --no-create-home --shell /usr/sbin/nologin iac-turn-beta
 install -d -m 0755 "$scratch/rootfs" "$scratch/rootfs/usr/bin" "$scratch/rootfs/etc" \
     "$scratch/rootfs/run" "$scratch/rootfs/dev" "$scratch/rootfs/proc" "$scratch/rootfs/sys"
 install -d -m 1777 "$scratch/rootfs/tmp"
@@ -37,6 +43,8 @@ ops=$repo/ops/iac-internet-preview
 flags=(-O2 -Wall -Wextra -Werror -static)
 cc "${flags[@]}" "$ops/iac-turn-bind-policy.c" -o "$policy"
 cc "${flags[@]}" "$repo/tests/integration/iac_turn_bind_probe.c" -o "$scratch/rootfs/usr/bin/bind-probe"
+if "$policy" --check > "$scratch/inactive.log" 2>&1; then exit 1; fi
+grep -F 'exact cgroup v2 service directory is unavailable' "$scratch/inactive.log"
 install -m 0755 /usr/bin/turnserver "$scratch/rootfs/usr/bin/turnserver"
 ldd /usr/bin/turnserver | awk '/=> \// {print $3} $1 ~ /^\// {print $1}' > "$scratch/coturn-libs"
 [[ -s $scratch/coturn-libs ]]
@@ -44,8 +52,8 @@ while IFS= read -r library; do
     cp -L --parents -- "$library" "$scratch/rootfs"
 done < "$scratch/coturn-libs"
 printf '%s\n' 'passwd: files' 'group: files' 'hosts: files' > "$scratch/rootfs/etc/nsswitch.conf"
-getent passwd nobody > "$scratch/rootfs/etc/passwd"
-getent group nogroup > "$scratch/rootfs/etc/group"
+getent passwd iac-turn-beta > "$scratch/rootfs/etc/passwd"
+getent group iac-turn-beta > "$scratch/rootfs/etc/group"
 umask 077
 openssl rand -hex 32 > "$scratch/synthetic-key"
 awk -v ip=127.0.0.1 '
@@ -55,7 +63,6 @@ awk -v ip=127.0.0.1 '
 sed -e "s|/opt/iac-call-beta/releases/VERIFIED_RELEASE_SHA/host-bin/iac-turn-bind-policy|$policy|" \
     -e "s|/opt/iac-call-beta/releases/VERIFIED_RELEASE_SHA/turn-rootfs|$scratch/rootfs|" \
     -e "s|/etc/iac-call-beta/turnserver.conf|$scratch/turnserver.conf|" \
-    -e 's/^User=iac-turn-beta$/User=nobody/' -e 's/^Group=iac-turn-beta$/Group=nogroup/' \
     -e 's|^ExecStart=/usr/bin/turnserver|ExecStart=/usr/bin/bind-probe /usr/bin/turnserver|' \
     -e 's/^StandardOutput=null$/StandardOutput=journal/' \
     -e 's/^StandardError=null$/StandardError=journal/' \
