@@ -1,0 +1,18 @@
+# Standalone beta table. Substitute the verified IPv4 and unique numeric beta TURN UID.
+# Host policy admits only the exact IPv4 UDP listener via a separately approved rule.
+table inet iac_call_beta {
+    counter relay_local {}
+    counter listener_reply {}
+    counter allocation_ingress_denied {}
+    counter turn_egress_denied {}
+    chain input {
+        type filter hook input priority -5; policy accept;
+        iifname != "lo" ip daddr VERIFIED_VPS_PUBLIC_IPV4 udp dport 20000-20015 counter name allocation_ingress_denied drop
+    }
+    chain output {
+        type filter hook output priority -5; policy accept;
+        meta skuid BETA_TURN_UID oifname "lo" ip saddr VERIFIED_VPS_PUBLIC_IPV4 ip daddr VERIFIED_VPS_PUBLIC_IPV4 udp sport 20000-20015 udp dport 20000-20015 counter name relay_local accept
+        meta skuid BETA_TURN_UID ip saddr VERIFIED_VPS_PUBLIC_IPV4 udp sport 13478 ct direction reply ct state established counter name listener_reply accept
+        meta skuid BETA_TURN_UID counter name turn_egress_denied drop
+    }
+}

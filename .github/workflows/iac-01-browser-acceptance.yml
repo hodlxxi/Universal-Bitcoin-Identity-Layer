@@ -1,0 +1,83 @@
+name: IAC-01 browser acceptance
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  browser-acceptance:
+    if: >-
+      github.repository == 'hodlxxi/Universal-Bitcoin-Identity-Layer' &&
+      github.event.pull_request.number == 601 &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.head.ref == 'feat/iac-01-isolated-invite-call-v0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      IAC_CANDIDATE: ${{ github.event.pull_request.head.sha }}
+      IAC_BASE: ${{ github.event.pull_request.base.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Verify checkout and runner image
+        shell: bash
+        run: |
+          test "$IAC_BASE" = 97b5ad9b1ba51deb958d2e5e7da4b9f69e7cee75
+          test "$(git rev-parse HEAD)" = "$IAC_CANDIDATE"
+          test -z "$(git status --porcelain)"
+          test "$(id -u)" -ne 0
+          test "$ImageOS" = ubuntu24
+          test -n "$ImageVersion"
+          printf 'Base %s\nCandidate %s\nRunner image %s %s\n' "$IAC_BASE" "$IAC_CANDIDATE" "$ImageOS" "$ImageVersion"
+          dpkg-query -W google-chrome-stable
+          /usr/bin/google-chrome --version
+      - name: Provision disposable test tools
+        shell: bash
+        run: |
+          iac_apt=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- -o Acquire::Retries=3)
+          test -s /etc/apt/sources.list.d/ubuntu.sources
+          test ! -e /run/systemd/system/coturn.service
+          sudo systemctl mask --runtime coturn.service nginx.service
+          sudo apt-get "${iac_apt[@]}" update -o APT::Update::Error-Mode=any
+          sudo apt-get "${iac_apt[@]}" install -y --no-install-recommends coturn libnss3-tools nginx nftables
+          test "$(systemctl show coturn.service -p ActiveState --value)" = inactive
+          test "$(systemctl show nginx.service -p ActiveState --value)" = inactive
+          dpkg-query -W coturn libnss3-tools nginx nftables
+          python3 -m venv "$RUNNER_TEMP/iac-venv"
+          "$RUNNER_TEMP/iac-venv/bin/python" -m pip install -r requirements.txt pytest
+      - name: Exercise real TURN bind enforcement on Ubuntu systemd without BPF_FRAMEWORK
+        shell: bash
+        run: |
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin GITHUB_ACTIONS="$GITHUB_ACTIONS" ImageOS="$ImageOS" \
+            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_turn_bind_systemd.sh" "$GITHUB_WORKSPACE"
+      - name: Run independent browser acceptance inside loopback namespace
+        shell: bash
+        run: |
+          iac_scratch=$(mktemp -d "$RUNNER_TEMP/iac01.XXXXXXXX")
+          trap 'rm -rf -- "$iac_scratch"' EXIT
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child /bin/bash -euc '
+            ip link set dev lo up
+            exec runuser -u "$1" -- env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$2" "$3" "$2/tests/integration/iac_01_browser_acceptance.py" "$4" "$5"
+          ' iac-test "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"
+      - name: Run Internet profile browser and transport gates in disposable namespaces
+        shell: bash
+        run: |
+          iac_scratch=$(mktemp -d /tmp/iac-internet.XXXXXXXX)
+          trap 'sudo rm -rf -- "$iac_scratch"' EXIT
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
+            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" browser \
+            "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"
+      - name: Run extension-free mobile guest acceptance in disposable namespaces
+        shell: bash
+        run: |
+          iac_scratch=$(mktemp -d /tmp/iac-mobile.XXXXXXXX)
+          trap 'sudo rm -rf -- "$iac_scratch"' EXIT
+          sudo env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin unshare --net --fork --kill-child \
+            /bin/bash "$GITHUB_WORKSPACE/tests/integration/iac_internet_network.sh" mobile \
+            "$(id -un)" "$GITHUB_WORKSPACE" "$RUNNER_TEMP/iac-venv/bin/python" "$iac_scratch" "$IAC_CANDIDATE"

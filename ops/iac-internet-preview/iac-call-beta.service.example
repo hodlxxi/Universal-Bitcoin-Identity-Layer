@@ -1,0 +1,30 @@
+[Unit]
+Description=IAC Internet Preview private web backend
+ConditionPathExists=/run/iac-beta-approval/web
+[Service]
+User=iac-call-beta
+Group=iac-call-proxy
+RootDirectory=/opt/iac-call-beta/releases/VERIFIED_RELEASE_SHA/rootfs
+WorkingDirectory=/app
+RuntimeDirectory=iac-call-beta
+RuntimeDirectoryMode=0750
+UMask=0007
+LoadCredential=turn-secret:/etc/iac-call-beta/turn-secret
+LoadCredential=synthetic-subjects:/etc/iac-call-beta/synthetic-subjects.json
+Environment=IAC_INTERNET_PREVIEW=1 IAC_RELAY_IPV4=VERIFIED_VPS_PUBLIC_IPV4 IAC_PROXY_UID=NGINX_WORKER_UID
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/venv/bin/python -m app.iac_internet_preview
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+CPUQuota=50%
+MemoryMax=256M
+TasksMax=32
+RuntimeMaxSec=30min
+StandardOutput=null
+StandardError=journal
