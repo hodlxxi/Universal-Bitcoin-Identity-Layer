@@ -1356,7 +1356,9 @@ def test_review_unrelated_client_and_disabled_logout_keep_compatibility(state, m
         assert db.get(OAuthSessionCodeBinding, code) is None
     del app.extensions[EXTENSION]
     issued = exchange(state[2])
-    assert client.get("/logout").status_code == 302
+    assert client.get("/logout").status_code == 200
+    with client.session_transaction() as cookie:
+        assert cookie["logged_in_pubkey"] == SUBJECT
     assert state[2].resolve(issued["access_token"]).subject == SUBJECT
 
 

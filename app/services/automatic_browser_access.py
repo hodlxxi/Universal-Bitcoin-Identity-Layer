@@ -25,6 +25,10 @@ def canonical_browser_access(subject):
 
 def verified_browser_access(pubkey, *, persist_subject=False):
     """Called only after the login handler has verified proof of key control."""
+    from app.services.oauth_browser_authentication import LEGACY_LOGOUT_NONCE_KEY
+
+    # A new login must not inherit a confirmation minted before it.
+    session.pop(LEGACY_LOGOUT_NONCE_KEY, None)
     try:
         subject = canonical_xonly_pubkey(pubkey)
     except (TypeError, ValueError):
