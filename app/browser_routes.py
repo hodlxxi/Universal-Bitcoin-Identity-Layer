@@ -1379,9 +1379,13 @@ if (qrBox && typeof QRCode !== "undefined") renderQR(qrBox, lnurl);
 def perform_browser_logout(*, audit_logger=None, remote_addr=None):
     from flask import current_app
 
-    from app.services.oauth_browser_authentication import protected_browser_logout
+    from app.services.oauth_browser_authentication import (
+        legacy_browser_logout,
+        lifecycle_enabled,
+        protected_browser_logout,
+    )
 
-    guarded = protected_browser_logout()
+    guarded = protected_browser_logout() if lifecycle_enabled() else legacy_browser_logout()
     if guarded is not None:
         return guarded
     if audit_logger is not None:

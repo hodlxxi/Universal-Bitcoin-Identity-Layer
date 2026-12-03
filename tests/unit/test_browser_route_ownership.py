@@ -142,11 +142,10 @@ def test_browser_route_runtime_compatibility(client):
         sess["logged_in_pubkey"] = "test-pubkey"
 
     response = client.get("/logout", follow_redirects=False)
-    assert response.status_code in (302, 303)
-    assert response.headers["Location"].endswith("/login")
-
+    assert response.status_code == 200
+    assert b"Log out of UBID?" in response.data
     with client.session_transaction() as sess:
-        sess["logged_in_pubkey"] = "test-pubkey"
+        assert sess["logged_in_pubkey"] == "test-pubkey"
 
     response = client.get("/playground")
     assert response.status_code == 200

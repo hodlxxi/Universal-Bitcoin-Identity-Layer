@@ -11,6 +11,7 @@ Tests all authentication methods:
 
 import json
 import os
+import re
 import time
 from unittest.mock import MagicMock, patch
 
@@ -241,30 +242,25 @@ class TestGuestLogin:
 class TestSessionManagement:
     """Test session creation, validation, and expiry."""
 
-    def test_logout_clears_session(self, client):
-        """Test that logout clears session."""
-        # Create session
-        with client.session_transaction() as sess:
+    def test_logout_post_clears_session_and_emits_audit_event(self, client):
+        origin = "https://identity.example"
+        client.application.config["APP_CONFIG"]["JWT_ISSUER"] = origin
+        with client.session_transaction(base_url=origin) as sess:
             sess["logged_in_pubkey"] = "test_pubkey"
             sess["access_level"] = "full"
 
-        # Logout
-        response = client.get("/logout")
-
-        assert response.status_code == 302  # Redirect
-
-        # Check session cleared
-        with client.session_transaction() as sess:
-            assert "logged_in_pubkey" not in sess
-
-    def test_logout_emits_audit_event(self, client):
-        """Test that logout records the auth.logout audit event."""
-        with patch("app.blueprints.auth.audit_logger.log_event") as mock_log_event:
-            response = client.get("/logout")
+        with patch("app.blueprints.auth.audit_logger.log_event") as log_event:
+            confirmation = client.get("/logout", base_url=origin)
+            assert confirmation.status_code == 200
+            token = re.search(rb'name="csrf_token" value="([0-9a-f]{64})"', confirmation.data)[1].decode()
+            log_event.assert_not_called()
+            response = client.post("/logout", base_url=origin, headers={"Origin": origin}, data={"csrf_token": token})
+            log_event.assert_called_once_with("auth.logout", ip="127.0.0.1")
 
         assert response.status_code == 302
         assert response.headers["Location"].endswith("/login")
-        mock_log_event.assert_called_once_with("auth.logout", ip="127.0.0.1")
+        with client.session_transaction(base_url=origin) as sess:
+            assert "logged_in_pubkey" not in sess
 
     def test_session_persistence_after_login(self, client, mock_rpc):
         """Test that session persists after successful login."""
