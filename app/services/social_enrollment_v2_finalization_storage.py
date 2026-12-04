@@ -5546,7 +5546,8 @@ def _attest_authority_definitions(connection, relations, functions):
                 (publisher, "SELECT"),
                 (publisher, "INSERT"),
                 (publisher, "UPDATE"),
-            ) + _staging_evidence_read_acl(connection, evidence),
+            )
+            + _staging_evidence_read_acl(connection, evidence),
         }
 
     for name, profiles in AUTHORITY_CONSTRAINTS.items():
