@@ -21,7 +21,7 @@ from app.services import social_messaging_device_ed25519_association_lifecycle a
 from app.services import social_messaging_mobile_pre_enrollment_v2 as v2
 from app.services import social_preaccepted_enrollment_v2_atomic_acceptance_storage as durable
 from app.services.social_device_challenge_revision_storage import _native_catalog_object
-from app.services.postgres_catalog_definitions import restored_catalog_definitions
+from app.services.postgres_catalog_definitions import restored_catalog_definitions, valid_catalog_attribute_options
 from app.services.social_enrollment_v2_finalization_contract import _deny, _sanitized
 
 RUNTIME_ENABLED = False
@@ -2911,7 +2911,7 @@ def _attest_shared_attributes(
             attinhcount=0,
             attcollation=100 if typ in (25, 1043) else 0,
             attacl=column_acls.get(name) if column_acls else None,
-            attoptions=None,
+            attoptions=a["attoptions"],
             attfdwoptions=None,
             attmissingval=None,
         )
@@ -2927,6 +2927,7 @@ def _attest_shared_attributes(
         wanted["attnotnull"] = a["attnotnull"]
         if (
             not matching
+            or not valid_catalog_attribute_options(a["attoptions"])
             or a != wanted
             or any(type(a[k]) is not int for k in ("attstattarget", "attlen", "attndims", "attcacheoff"))
         ):
@@ -5416,6 +5417,51 @@ def _attest_canonical_admission_fks(connection, relations):
     return identities, constraints
 
 
+def _staging_evidence_read_acl(connection, relation):
+    pin = getattr(connection, "_catalog_role_pin", None)
+    if pin is None or pin.role_name != "ubid_v2_staging_challenge":
+        return ()
+
+    # MEMBER includes SET ROLE paths that do not confer inherited privileges.
+    # Only the implicit database owner membership is allowed for this reader.
+    row = connection.execute(
+        text("""
+            SELECT reader.oid::bigint,
+                   reader.rolcanlogin AND NOT (
+                       reader.rolsuper OR reader.rolcreaterole OR reader.rolcreatedb
+                       OR reader.rolreplication OR reader.rolbypassrls
+                       OR EXISTS (
+                           SELECT 1 FROM pg_catalog.pg_roles reachable
+                           WHERE (reachable.oid = reader.oid
+                               OR pg_catalog.pg_has_role(reader.oid, reachable.oid, 'MEMBER'))
+                             AND (
+                                 (reachable.oid <> reader.oid AND reachable.rolname <> 'pg_database_owner')
+                                 OR pg_catalog.has_table_privilege(
+                                     reachable.oid, :oid,
+                                     'INSERT,UPDATE,DELETE,TRUNCATE,REFERENCES,TRIGGER,SELECT WITH GRANT OPTION'
+                                 )
+                                 OR pg_catalog.has_any_column_privilege(
+                                     reachable.oid, :oid, 'INSERT,UPDATE,REFERENCES,SELECT WITH GRANT OPTION'
+                                 )
+                             )
+                       )
+                   ) AND pg_catalog.has_table_privilege(reader.oid, :oid, 'SELECT')
+            FROM (VALUES (1)) AS scope(marker)
+            LEFT JOIN pg_catalog.pg_roles reader ON reader.rolname = 'hodlxxi_staging'
+            WHERE pg_catalog.current_database() = 'hodlxxi_staging_v124a'
+              AND current_user = 'ubid_v2_staging_finalizer'
+              AND current_user = session_user
+        """),
+        {"oid": relation["oid"]},
+    ).one_or_none()
+    if row is None:
+        return ()
+    reader, read_only = row
+    if type(reader) is not int or reader <= 0 or read_only is not True:
+        _deny()
+    return ((reader, "SELECT"),)
+
+
 def _attest_authority_definitions(connection, relations, functions):
     """Closed model/migration definitions; external scope is only FK bindings."""
     identities, constraints = [], {}
@@ -5500,7 +5546,8 @@ def _attest_authority_definitions(connection, relations, functions):
                 (publisher, "SELECT"),
                 (publisher, "INSERT"),
                 (publisher, "UPDATE"),
-            ),
+            )
+            + _staging_evidence_read_acl(connection, evidence),
         }
 
     for name, profiles in AUTHORITY_CONSTRAINTS.items():
