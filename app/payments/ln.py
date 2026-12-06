@@ -119,8 +119,10 @@ def _lncli_base_cmd() -> list[str]:
     if not macaroon:
         raise LightningPaymentError("Missing LND_MACAROONPATH for lnd_cli backend.")
 
+    # Use an explicit deployment path when the worker PATH is restricted.
+    executable = (os.getenv("LND_LNCLI_BIN") or "").strip() or "lncli"
     cmd = [
-        "lncli",
+        executable,
         f"--rpcserver={rpcserver}",
         f"--tlscertpath={tlscert}",
         f"--macaroonpath={macaroon}",
