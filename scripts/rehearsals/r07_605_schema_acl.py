@@ -245,6 +245,14 @@ def catalog(connection):
         "memberships": "SELECT pg_get_userbyid(roleid),pg_get_userbyid(member),admin_option,inherit_option,set_option FROM pg_auth_members WHERE member IN (SELECT oid FROM pg_roles WHERE rolname LIKE 'hxxi_r07_v2_%' OR rolname IN ('hodlxxi','hodlxxi_canonical_owner','hodlxxi_canonical_publisher')) ORDER BY 1,2",
     }
     result = {}
+    queries.update(
+        {
+            "role_attributes": "SELECT rolname,rolcanlogin,rolinherit,rolsuper,rolcreaterole,rolcreatedb,rolreplication,rolbypassrls,rolconfig FROM pg_roles WHERE rolname LIKE 'hxxi_r07_v2_%' OR rolname IN ('hodlxxi','hodlxxi_canonical_owner','hodlxxi_canonical_publisher') ORDER BY rolname",
+            "function_acl": "SELECT p.oid::regprocedure::text,pg_get_userbyid(x.grantor),CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END,x.privilege_type,x.is_grantable FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) x WHERE n.nspname='public' ORDER BY 1,2,3,4",
+            "schema_acl": "SELECT n.nspname,pg_get_userbyid(n.nspowner),CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END,x.privilege_type,x.is_grantable FROM pg_namespace n CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl,acldefault('n',n.nspowner))) x WHERE n.nspname='public' ORDER BY 1,2,3,4",
+            "database_acl": "SELECT d.datname,pg_get_userbyid(d.datdba),CASE WHEN x.grantee=0 THEN 'PUBLIC' ELSE pg_get_userbyid(x.grantee) END,x.privilege_type,x.is_grantable FROM pg_database d CROSS JOIN LATERAL aclexplode(coalesce(d.datacl,acldefault('d',d.datdba))) x WHERE d.datname=current_database() ORDER BY 1,2,3,4",
+        }
+    )
     with connection.cursor() as cursor:
         for name, query in queries.items():
             cursor.execute(query)
@@ -441,10 +449,15 @@ def main():
             for role in ROLES:
                 cur.execute(
                     sql.SQL(
-                        "CREATE ROLE {} {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT PASSWORD %s"
+                        "CREATE ROLE {} {} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS {} PASSWORD %s"
                     ).format(
                         sql.Identifier(role),
                         sql.SQL("NOLOGIN" if role == ROLES[0] else "LOGIN"),
+                        # The pinned native peer-role contract explicitly checks
+                        # rolinherit=True. PG16 memberships below already pin
+                        # INHERIT TRUE and SET FALSE, so their effective rights
+                        # do not change with this future-membership default.
+                        sql.SQL("INHERIT" if role in ROLES[2:4] else "NOINHERIT"),
                     ),
                     (passwords[role],),
                 )
@@ -975,6 +988,25 @@ def main():
                     cur.execute("RESET ROLE")
                 snap = catalog(admin)
                 dump(output / "catalog.json", snap)
+                baseline = {
+                    k: v
+                    for k, v in snap.items()
+                    if k
+                    not in (
+                        "role_attributes",
+                        "function_acl",
+                        "schema_acl",
+                        "database_acl",
+                    )
+                }
+                report["baseline_public_catalog_revision"] = "sha256:" + digest(
+                    json.dumps(
+                        baseline, sort_keys=True, separators=(",", ":"), default=str
+                    ).encode()
+                )
+                report["schema_revision_contract"] = (
+                    "public-catalog-and-role-bindings-v2"
+                )
                 report["schema_revision"] = "sha256:" + digest(
                     json.dumps(
                         snap, sort_keys=True, separators=(",", ":"), default=str
