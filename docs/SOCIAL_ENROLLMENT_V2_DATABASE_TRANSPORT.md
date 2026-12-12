@@ -57,7 +57,9 @@ Every newly opened physical connection still verifies the exact database,
 owner work. In version 2 it additionally requires both server IP/port functions
 to return NULL, and `listen_addresses` to be empty. A Unix connection to a
 cluster that also listens on TCP is rejected. Initialization rolls back before
-the application receives the connection.
+the application receives the connection. The transport-check functions are
+qualified with `pg_catalog`, so a role-controlled `search_path` cannot hide a
+TCP listener by shadowing `current_setting`.
 
 Construction does not connect or check socket availability. A successful HTTP
 login page or an assembled engine therefore does not prove a private native

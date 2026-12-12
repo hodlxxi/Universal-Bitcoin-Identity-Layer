@@ -209,6 +209,19 @@ def test_direct_connection_rejects_wrong_role_oid(configured, unix_target, monke
 
 def test_socket_schema_rejects_cluster_that_also_listens_on_tcp(configured, clusters, monkeypatch):
     target = clusters(tcp=True)
+    admin = create_engine(
+        target.admin_url, poolclass=NullPool, hide_parameters=True, connect_args={"hostaddr": "", "connect_timeout": 5}
+    )
+    try:
+        with REAL_CONNECT(admin) as db, db.begin():
+            # A role-controlled search_path must not hide a live TCP listener.
+            db.exec_driver_sql(
+                "CREATE FUNCTION public.current_setting(text) RETURNS text LANGUAGE sql AS $$ "
+                "SELECT CASE WHEN $1 = 'listen_addresses' THEN '' ELSE pg_catalog.current_setting($1) END $$"
+            )
+            db.exec_driver_sql("ALTER ROLE " + ROLES[0] + " SET search_path = public,pg_catalog")
+    finally:
+        admin.dispose()
     instance = assemble(configured, target, monkeypatch)
     try:
         with pytest.raises(runtime.EnrollmentRuntimeConfigurationError):

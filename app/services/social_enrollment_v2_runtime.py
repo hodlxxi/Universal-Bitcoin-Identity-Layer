@@ -113,8 +113,8 @@ def _verify_direct_role_connection(connection, *, database, role, role_oid, unix
             _deny()
         if unix_only:
             cursor.execute(
-                "SELECT inet_server_addr() IS NULL,inet_server_port() IS NULL,"
-                "current_setting('listen_addresses') = ''"
+                "SELECT pg_catalog.inet_server_addr() IS NULL,pg_catalog.inet_server_port() IS NULL,"
+                "pg_catalog.current_setting('listen_addresses') = ''"
             )
             if cursor.fetchone() != (True, True, True):
                 _deny()
