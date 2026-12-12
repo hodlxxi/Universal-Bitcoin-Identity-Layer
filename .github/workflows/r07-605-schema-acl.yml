@@ -1,0 +1,49 @@
+name: R07 exact-605 schema ACL
+
+on:
+  push:
+    branches: [codex/r07-605-schema-acl]
+
+permissions:
+  contents: read
+
+jobs:
+  empty-unix-pg16-schema-acl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: 0b0dd66490f8df06d74f8e921a7d092b2d81a6da
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Require PostgreSQL 16 tools
+        run: |
+          if [ ! -x /usr/lib/postgresql/16/bin/initdb ]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-16
+          fi
+          /usr/lib/postgresql/16/bin/postgres --version
+      - name: Install exact source test dependencies
+        run: python -m pip install -r source/requirements.txt
+      - name: Bootstrap and test six roles on exact source
+        run: |
+          python -B harness/scripts/rehearsals/r07_605_schema_acl.py \
+            --repo "$GITHUB_WORKSPACE/source" \
+            --pg-bin /usr/lib/postgresql/16/bin \
+            --output "$GITHUB_WORKSPACE/run-output"
+      - name: Preserve sanitized result and catalog metadata
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r07-605-schema-acl-result
+          path: run-output/*.json
+          if-no-files-found: error
+          retention-days: 14
