@@ -10,7 +10,10 @@ It requires a root-owned regular bounded file without group write or public
 access, rejects duplicate fields and symlinks, and accepts only the complete
 versioned vocabulary in `social_enrollment_v2_runtime.py`.
 The manifest pins two different direct PostgreSQL login roles by name and OID.
-The existing credential file supplies only their loopback PostgreSQL credentials.
+The credential file supplies their explicitly selected PostgreSQL endpoint.
+Version 1 remains restricted to loopback TCP; version 2 selects a normalized
+Unix socket directory and requires a Unix-only PostgreSQL 16 cluster. See the
+[database transport contract](SOCIAL_ENROLLMENT_V2_DATABASE_TRANSPORT.md).
 Every new physical connection verifies database, current and session role, OID
 and PostgreSQL 16 before owner work. Pools are not shared: the challenge writer,
 native session issuer and assertion replay store use one session factory; the
