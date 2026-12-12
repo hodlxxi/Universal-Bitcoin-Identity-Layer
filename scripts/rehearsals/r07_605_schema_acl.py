@@ -826,7 +826,92 @@ def main():
             hide_parameters=True,
             connect_args={"hostaddr": "", "connect_timeout": 5},
         )
+        diagnostic = []
+
+        def observe_guard(frame, event, argument):
+            # Read-only tracing observes exceptions before the unchanged source
+            # sanitizer removes their context. Never read keys, tokens, SQL
+            # parameters, rows, connection reprs or other arbitrary locals.
+            if event != "exception" or not frame.f_code.co_filename.startswith(
+                str(repo / "app/services")
+            ):
+                return observe_guard
+            _, error, _ = argument
+            error_class = type(error).__name__
+            if error_class not in (
+                "FinalizationDenied",
+                "CatalogRoleDenied",
+                "TypeError",
+                "AssertionError",
+            ) and not getattr(error, "pgcode", None):
+                return observe_guard
+            item = {
+                "file": Path(frame.f_code.co_filename).name,
+                "function": frame.f_code.co_name,
+                "line": frame.f_lineno,
+                "error_class": error_class,
+            }
+            if getattr(error, "pgcode", None):
+                item["sqlstate"] = error.pgcode
+            local = frame.f_locals
+            relation = local.get("relation")
+            if isinstance(relation, dict) and isinstance(relation.get("relname"), str):
+                item["relation"] = relation["relname"]
+            for key in ("name", "canonical"):
+                value = local.get(key)
+                if (
+                    type(value) is bool
+                    or type(value) is str
+                    and re.fullmatch(r"[a-z][a-z0-9_]*", value)
+                ):
+                    item[key] = value
+            for key in ("seen", "expected"):
+                value = local.get(key)
+                if isinstance(value, (set, frozenset)) and all(
+                    type(v) is str and re.fullmatch(r"[a-z][a-z0-9_]*", v)
+                    for v in value
+                ):
+                    item[key] = sorted(value)
+            if frame.f_code.co_name == "_attest_shared_acl":
+
+                def safe_acl(value):
+                    if not isinstance(value, (set, frozenset)):
+                        return None
+                    if not all(
+                        isinstance(p, tuple)
+                        and len(p) == 2
+                        and type(p[0]) is int
+                        and type(p[1]) is str
+                        and p[1]
+                        in (
+                            "SELECT",
+                            "INSERT",
+                            "UPDATE",
+                            "DELETE",
+                            "TRUNCATE",
+                            "REFERENCES",
+                            "TRIGGER",
+                        )
+                        for p in value
+                    ):
+                        return None
+                    return [list(v) for v in sorted(value)]
+
+                actual = safe_acl(local.get("actual"))
+                accepted = local.get("accepted")
+                if actual is not None:
+                    item["actual_acl"] = actual
+                if isinstance(accepted, tuple):
+                    candidates = [safe_acl(v) for v in accepted]
+                    if all(v is not None for v in candidates):
+                        item["accepted_acls"] = candidates
+            if len(diagnostic) < 64 and item not in diagnostic:
+                diagnostic.append(item)
+            return observe_guard
+
+        previous_trace = sys.gettrace()
         try:
+            sys.settrace(observe_guard)
             with Session(engine) as session, session.begin(), catalog_role_scope(
                 session, ChallengeWriterCatalogPin(ROLES[2], role_oids[ROLES[2]])
             ):
@@ -847,7 +932,28 @@ def main():
                 ],
             }
         finally:
+            sys.settrace(previous_trace)
             engine.dispose()
+        report["native_failure_trace"] = diagnostic
+        with admin.cursor() as cur:
+            report["remaining_records"] = {}
+            for label, query in (
+                ("users", "SELECT count(*) FROM public.users"),
+                (
+                    "full_evidence",
+                    "SELECT count(*) FROM public.current_entitlement_evidence WHERE identity_class='full'",
+                ),
+                (
+                    "enrollment_receipts",
+                    "SELECT count(*) FROM public.social_device_enrollment_admission_receipts",
+                ),
+                (
+                    "import_intents",
+                    "SELECT count(*) FROM public.canonical_auto_import_intents_v1",
+                ),
+            ):
+                cur.execute(query)
+                report["remaining_records"][label] = cur.fetchone()[0]
         report["result"] = (
             "PASS"
             if report["native_attestation"] == "PASS"
