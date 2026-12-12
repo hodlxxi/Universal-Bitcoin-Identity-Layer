@@ -147,6 +147,147 @@ def test_real_assembly_keeps_two_factories_and_shared_writer_replay(configured):
         result.close()
 
 
+@pytest.fixture
+def unix_configured(configured, monkeypatch):
+    cfg, manifest = configured
+    credentials = runtime.read_operator_json(manifest["databaseCredentialsPath"])
+    credentials.pop("host")
+    credentials.update(
+        schema=runtime.UNIX_CREDENTIAL_SCHEMA,
+        transport="unix_socket_only",
+        socketDirectory="/run/hxxi-r07-msg-v2/postgres",
+    )
+    monkeypatch.setattr(runtime, "read_operator_json", lambda _: deepcopy(credentials))
+    return cfg, manifest, credentials
+
+
+@pytest.mark.parametrize("unix_only", [False, True])
+def test_selected_transport_reaches_both_driver_connections(configured, unix_configured, monkeypatch, unix_only):
+    import sqlalchemy
+
+    cfg, manifest, credentials = unix_configured
+    if not unix_only:
+        credentials.pop("transport")
+        credentials.pop("socketDirectory")
+        credentials.update(schema=runtime.CREDENTIAL_SCHEMA, host="127.0.0.1")
+    original = sqlalchemy.create_engine
+    calls = []
+
+    def create(url, **kwargs):
+        calls.append((url, kwargs))
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(sqlalchemy, "create_engine", create)
+    result = runtime.build_enrollment_application_runtime(cfg, manifest)
+    try:
+        assert len(calls) == 2
+        expected_host = credentials["socketDirectory"] if unix_only else "127.0.0.1"
+        assert [url.host for url, _ in calls] == [expected_host, expected_host]
+        assert [url.username for url, _ in calls] == ["synthetic_writer", "synthetic_finalizer"]
+        for engine, (_, options) in zip(result.engines, calls):
+            _, driver = engine.dialect.create_connect_args(engine.url)
+            assert driver["host"] == expected_host and driver["port"] == 55444
+            assert driver["dbname"] == "synthetic_runtime" and not engine.url.query
+            assert (options["connect_args"].get("hostaddr") == "") is unix_only
+            assert options["hide_parameters"] is True
+    finally:
+        result.close()
+
+
+@pytest.mark.parametrize("host", ["localhost", "::1", "0.0.0.0", "192.0.2.1", "/run/new-postgres", "", None])
+def test_v1_does_not_gain_other_transports(configured, host):
+    _, manifest = configured
+    credentials = runtime.read_operator_json(manifest["databaseCredentialsPath"])
+    credentials["host"] = host
+    with pytest.raises(runtime.EnrollmentRuntimeConfigurationError):
+        runtime._database_credentials(credentials)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"schema": runtime.CREDENTIAL_SCHEMA},
+        {"transport": "tcp"},
+        {"transport": "unix"},
+        {"host": "127.0.0.1"},
+        {"hostaddr": "127.0.0.1"},
+        {"service": "other"},
+        {"dsn": "postgresql://other"},
+        {"options": "-c role=other"},
+        {"port": True},
+        {"port": 0},
+        {"port": 65536},
+        {"port": "55617"},
+        {"database": "other-db"},
+        {"database": "postgres?host=other"},
+        {"socketDirectory": "relative"},
+        {"socketDirectory": "127.0.0.1"},
+        {"socketDirectory": "/"},
+        {"socketDirectory": "//run/new"},
+        {"socketDirectory": "/run/../other"},
+        {"socketDirectory": "/run/./new"},
+        {"socketDirectory": "/run//new"},
+        {"socketDirectory": "/run/new/"},
+        {"socketDirectory": "/run/new,127.0.0.1"},
+        {"socketDirectory": "/run/new with spaces"},
+        {"socketDirectory": "/run/new\x00"},
+        {"socketDirectory": "/run/new\n"},
+        {"socketDirectory": "@abstract"},
+        {"socketDirectory": None},
+    ],
+)
+def test_unix_credentials_fail_before_engine_creation(unix_configured, monkeypatch, change):
+    import sqlalchemy
+
+    cfg, manifest, credentials = unix_configured
+    credentials.update(change)
+    calls = []
+    monkeypatch.setattr(sqlalchemy, "create_engine", lambda *_args, **_kwargs: calls.append(True))
+    with pytest.raises(runtime.EnrollmentRuntimeConfigurationError):
+        runtime.build_enrollment_application_runtime(cfg, manifest)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "change", ["same_role", "wrong_oid", "extra_role", "missing_role", "wrong_user", "short_password"]
+)
+def test_unix_configuration_preserves_separate_role_pins_and_credentials(unix_configured, change):
+    cfg, manifest, credentials = unix_configured
+    if change == "same_role":
+        manifest["finalizer"] = manifest["challengeWriter"]
+    elif change == "wrong_oid":
+        manifest["finalizer"]["roleOid"] = True
+    elif change == "extra_role":
+        credentials["roles"]["unexpected"] = credentials["roles"]["synthetic_writer"]
+    elif change == "missing_role":
+        credentials["roles"].pop("synthetic_finalizer")
+    elif change == "wrong_user":
+        credentials["roles"]["synthetic_writer"]["username"] = "synthetic_finalizer"
+    else:
+        credentials["roles"]["synthetic_writer"]["password"] = "short"
+    with pytest.raises(runtime.EnrollmentRuntimeConfigurationError):
+        runtime.build_enrollment_application_runtime(cfg, manifest)
+
+
+@pytest.mark.parametrize("transport", [(True, True, True), (False, False, True), (True, True, False), None])
+def test_unix_connection_requires_socket_and_no_tcp_listener(transport):
+    calls = []
+    rows = iter((("db", "writer", "writer", 20001, 160015), transport))
+    cursor = SimpleNamespace(
+        execute=lambda sql: calls.append(sql), fetchone=lambda: next(rows), close=lambda: calls.append("close")
+    )
+    connection = SimpleNamespace(cursor=lambda: cursor, rollback=lambda: calls.append("rollback"))
+    if transport == (True, True, True):
+        runtime._verify_direct_role_connection(connection, database="db", role="writer", role_oid=20001, unix_only=True)
+    else:
+        with pytest.raises(runtime.EnrollmentRuntimeConfigurationError):
+            runtime._verify_direct_role_connection(
+                connection, database="db", role="writer", role_oid=20001, unix_only=True
+            )
+    assert "inet_server_addr()" in calls[1]
+    assert calls[-2:] == ["close", "rollback"]
+
+
 @pytest.mark.parametrize(
     "change", ["extra_field", "literal_enabled", "same_role", "wrong_key", "wrong_trust_revision", "relative_key"]
 )

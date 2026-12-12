@@ -13,6 +13,7 @@ from dataclasses import dataclass, replace
 EXTENSION = "social_enrollment_v2_runtime_v1"
 SCHEMA = "ubid.social_enrollment_v2.runtime.v1"
 CREDENTIAL_SCHEMA = "ubid.social_enrollment_v2.database_credentials.v1"
+UNIX_CREDENTIAL_SCHEMA = "ubid.social_enrollment_v2.database_credentials.v2"
 FRESHNESS = "native-v2-60s-v1"
 
 
@@ -57,6 +58,37 @@ def read_operator_json(path):
         _deny()
 
 
+def _database_credentials(value):
+    if type(value) is not dict:
+        _deny()
+    if value.get("schema") == CREDENTIAL_SCHEMA:
+        credentials = _exact(value, ("schema", "database", "host", "port", "roles"))
+        host = credentials["host"]
+        if host != "127.0.0.1":
+            _deny()
+    elif value.get("schema") == UNIX_CREDENTIAL_SCHEMA:
+        credentials = _exact(value, ("schema", "transport", "database", "socketDirectory", "port", "roles"))
+        host = credentials["socketDirectory"]
+        if (
+            credentials["transport"] != "unix_socket_only"
+            or type(host) is not str
+            or re.fullmatch(r"/[A-Za-z0-9_./-]+", host) is None
+            or host.startswith("//")
+            or os.path.normpath(host) != host
+        ):
+            _deny()
+    else:
+        _deny()
+    if (
+        type(credentials["port"]) is not int
+        or not 1 <= credentials["port"] <= 65535
+        or type(credentials["database"]) is not str
+        or re.fullmatch(r"[a-z][a-z0-9_]{0,62}", credentials["database"]) is None
+    ):
+        _deny()
+    return credentials, host
+
+
 @dataclass(frozen=True, repr=False)
 class EnrollmentApplicationRuntime:
     enrollment: object
@@ -68,7 +100,7 @@ class EnrollmentApplicationRuntime:
             engine.dispose()
 
 
-def _verify_direct_role_connection(connection, *, database, role, role_oid):
+def _verify_direct_role_connection(connection, *, database, role, role_oid, unix_only=False):
     cursor = None
     try:
         cursor = connection.cursor()
@@ -79,6 +111,13 @@ def _verify_direct_role_connection(connection, *, database, role, role_oid):
         row = cursor.fetchone()
         if row is None or tuple(row[:4]) != (database, role, role, role_oid) or not 160000 <= row[4] < 170000:
             _deny()
+        if unix_only:
+            cursor.execute(
+                "SELECT inet_server_addr() IS NULL,inet_server_port() IS NULL,"
+                "current_setting('listen_addresses') = ''"
+            )
+            if cursor.fetchone() != (True, True, True):
+                _deny()
     except Exception:
         _deny()
     finally:
@@ -159,18 +198,8 @@ def build_enrollment_application_runtime(app_config, manifest=None):
             or m["challengeWriter"]["roleOid"] == m["finalizer"]["roleOid"]
         ):
             _deny()
-        credentials = _exact(
-            read_operator_json(m["databaseCredentialsPath"]), ("schema", "database", "host", "port", "roles")
-        )
-        if (
-            credentials["schema"] != CREDENTIAL_SCHEMA
-            or credentials["host"] != "127.0.0.1"
-            or type(credentials["port"]) is not int
-            or not 1 <= credentials["port"] <= 65535
-            or type(credentials["database"]) is not str
-            or re.fullmatch(r"[a-z][a-z0-9_]{0,62}", credentials["database"]) is None
-        ):
-            _deny()
+        credentials, database_host = _database_credentials(read_operator_json(m["databaseCredentialsPath"]))
+        unix_only = credentials["schema"] == UNIX_CREDENTIAL_SCHEMA
         _exact(credentials["roles"], (m["challengeWriter"]["roleName"], m["finalizer"]["roleName"]))
         factories = {}
         for profile in ("challengeWriter", "finalizer"):
@@ -187,7 +216,7 @@ def build_enrollment_application_runtime(app_config, manifest=None):
                     "postgresql+psycopg2",
                     username=name,
                     password=secret["password"],
-                    host=credentials["host"],
+                    host=database_host,
                     port=credentials["port"],
                     database=credentials["database"],
                 ),
@@ -199,12 +228,23 @@ def build_enrollment_application_runtime(app_config, manifest=None):
                     sslmode="disable",
                     gssencmode="disable",
                     options="-c statement_timeout=30000 -c lock_timeout=2000",
+                    # An inherited PGHOSTADDR must not turn a socket host into TCP.
+                    **({"hostaddr": ""} if unix_only else {}),
                 ),
             )
             engines.append(engine)
 
-            def connected(connection, _record, database=credentials["database"], role=name, oid=m[profile]["roleOid"]):
-                _verify_direct_role_connection(connection, database=database, role=role, role_oid=oid)
+            def connected(
+                connection,
+                _record,
+                database=credentials["database"],
+                role=name,
+                oid=m[profile]["roleOid"],
+                require_unix=unix_only,
+            ):
+                _verify_direct_role_connection(
+                    connection, database=database, role=role, role_oid=oid, unix_only=require_unix
+                )
 
             event.listen(engine, "connect", connected)
             factories[profile] = lambda selected=engine: Session(selected)
